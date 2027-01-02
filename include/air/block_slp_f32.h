@@ -742,6 +742,8 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
   w->vcap = f->nv;
   w->block = nb;
   w->bcap = f->nb;
+  w->block_lines = NULL;
+  w->block_line_cap = 0;
 
   /* Reserve 64 bytes of 16-byte-aligned scratch below the existing frame:
    *   scratch + 0:  splat0 (16B)
@@ -1564,12 +1566,18 @@ static int air_slp_f32_pack(const AirFunction *f, AirFunction *w, AirTarget targ
                   w->block[bk].target = guard_bk;
                   air_block_clear_jnz_false(&w->block[bk]);
                   unsigned orig_ft = is_jnz ? air_jnz_false(&orig_b, bk) : bk + 1;
-                  w->block[guard_bk] = (AirBlock){.start = g_start, .end = g_end, .exit = AIR_JNZ, .result = okc, .target = simd_bk, .line = line};
-                  w->block[scal_bk]  = (AirBlock){.start = sc_start, .end = sc_end, .exit = orig_b.exit, .result = sc_res, .target = orig_b.target, .line = orig_b.line};
+                  w->block[guard_bk] = (AirBlock){.start = g_start, .end = g_end, .exit = AIR_JNZ, .result = okc, .target = simd_bk};
+                  w->block[scal_bk]  = (AirBlock){.start = sc_start, .end = sc_end, .exit = orig_b.exit, .result = sc_res, .target = orig_b.target};
                   if (is_jnz) air_block_set_jnz_false(&w->block[scal_bk], orig_ft);
-                  w->block[simd_bk]  = (AirBlock){.start = sm_start, .end = sm_end, .exit = orig_b.exit, .result = sm_res, .target = orig_b.target, .line = orig_b.line};
+                  w->block[simd_bk]  = (AirBlock){.start = sm_start, .end = sm_end, .exit = orig_b.exit, .result = sm_res, .target = orig_b.target};
                   if (is_jnz) air_block_set_jnz_false(&w->block[simd_bk], orig_ft);
                   w->nb += add_b;
+                  if (line) air_block_set_line(w, guard_bk, line);
+                  int orig_line = air_block_line(f, bk);
+                  if (orig_line) {
+                    air_block_set_line(w, scal_bk, orig_line);
+                    air_block_set_line(w, simd_bk, orig_line);
+                  }
                   if (w->vars != f->vars) free((void *)w->vars);
                   w->vars = new_vars;
                   w->nvars += 3;

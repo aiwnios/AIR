@@ -453,6 +453,7 @@ static unsigned abi_extend(AirFunction *w, unsigned id, AirType t, AirTarget tar
 
 static void air_free_integer_copy(AirFunction *w) {
   free(w->v); free(w->block); free(w->vars); free(w->calls); free(w->call_args);
+  free(w->edge_arg_off); free(w->edge_args); free(w->block_lines);
 }
 
 enum { AIR_REM_PREDICATE = 1u, AIR_REM_VALUE = 2u };
@@ -565,8 +566,25 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
   w->ncall_args=0;
   w->v=NULL;
   w->vcap=0;
+  w->edge_arg_off=NULL; w->edge_args=NULL; w->edge_cap=0; w->edge_arg_cap=0;
+  w->block_lines=NULL; w->block_line_cap=0;
   w->block=malloc(f->nb*sizeof *w->block);
   w->bcap=f->nb;
+  if (f->block_lines && f->nb) {
+    w->block_lines=(int *)calloc(f->nb, sizeof(int));
+    if (!w->block_lines) return 0;
+    unsigned cn = f->block_line_cap && f->block_line_cap < f->nb ? f->block_line_cap : f->nb;
+    memcpy(w->block_lines, f->block_lines, (size_t)cn * sizeof(int));
+    w->block_line_cap = f->nb;
+  }
+  if (f->ssa_mode && f->edge_arg_off && f->nedges) {
+    w->edge_arg_off=(uint32_t *)malloc(((size_t)f->nedges+1u)*sizeof(uint32_t));
+    w->edge_args=(uint32_t *)malloc((f->nedge_args ? f->nedge_args : 1u)*sizeof(uint32_t));
+    if (!w->edge_arg_off || !w->edge_args) return 0;
+    memcpy(w->edge_arg_off, f->edge_arg_off, ((size_t)f->nedges+1u)*sizeof(uint32_t));
+    w->edge_cap = f->nedges + 1u;
+    w->edge_arg_cap = f->nedge_args ? f->nedge_args : 1u;
+  }
   w->vars=f->nvars ? malloc(f->nvars*sizeof *w->vars) : NULL;
   w->varcap=f->nvars;
   unsigned ca=0, calls=0, extra=0;
@@ -624,6 +642,15 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
     const AirBlock *b=&f->block[k];
     AirBlock *dest=&w->block[k];
     *dest=*b;
+    unsigned ps=air_block_param_start(b);
+    dest->param_start=w->nv;
+    for (unsigned i=ps;i<b->start;i++) {
+      AirValue pv=f->v[i];
+      if (narrow_int_for(target, pv.type)) pv.type=AIR_U64;
+      unsigned pid=narrow_emit(w, pv);
+      if (pid==UINT_MAX) goto done;
+      map[i]=pid;
+    }
     dest->start=w->nv;
     AirReciprocalMemo reciprocal={0}; /* Definitions are block-local. */
     for (unsigned i=b->start;i<b->end;i++) {
@@ -741,6 +768,14 @@ static int air_lower_integer_copy(AirTarget target, const AirFunction *f, AirFun
       if (dest->result==UINT_MAX) goto done;
     }
     dest->end=w->nv;
+  }
+  if (w->ssa_mode && w->edge_args && f->edge_args) {
+    for (uint32_t a=0; a<f->nedge_args; a++) {
+      uint32_t ov = f->edge_args[a];
+      if (ov == UINT32_MAX) w->edge_args[a] = UINT32_MAX;
+      else if (ov < f->nv) w->edge_args[a] = map[ov];
+      else goto done;
+    }
   }
   ok=1;
 done:

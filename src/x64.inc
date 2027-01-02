@@ -12,9 +12,12 @@
 #include "air/x64_ra_ssa.h"
 #include "air/block_ssa.h"
 #include "air/block_ssa_opt.h"
+#include "air/ssa_opt.h"
+#include "air/ssa_lower_ops.h"
 #include "air/block_licm.h"
 #include "air/block_loop_unswitch.h"
 #include "air/block_iv_sr.h"
+#include "air/ssa_iv_sr.h"
 #include "air/block_tco.h"
 #include "cfg_slot_branches.inc"
 #if !AIR_X64_WIN64
@@ -22,6 +25,7 @@
 #endif
 
 #include "arch/x86_64/driver/allocated_codegen.inc"
+#include "arch/x86_64/driver/ssa_guards.inc"
 
 int AIR_X64_CODEGEN(AirFunction *f, AirAllocation *a, AirMachineCode *out,
                     AirRelocs *relocs, AirCompileError *error) {
@@ -124,6 +128,45 @@ static int x64_entry_after_canonical(AirFunction *f,AirMachineCode *out,AirReloc
 
 static int x64_entry_impl(AirFunction *f,AirMachineCode *out,AirRelocs *relocs,
                           AirCompileError *error,AirCrossRequest *cross,int simd,AirCsrRequestFlags csr_flags) {
+  if (f && f->ssa_mode) {
+    /* Unified SSA fast path: optimize directly on AirFunction SSA (zero AirSsa
+     * build / destroy), then feed directly into AX (zero CrossSSA rebuild). */
+    AirPassState ssa_ps;
+    air_pass_state_init(&ssa_ps, f);
+    x64_ssa_guards(f, &ssa_ps);
+    AirDirectSsaOptStats dst = {0};
+    AirCrossRequest direct_req = cross ? *cross : (AirCrossRequest){.allocate = 1, .native_scalar_residency = 1};
+    int allow_ax = direct_req.allocate &&
+                   air_native_cross_enabled(f, AIR_OPT_FEATURE_CROSS_SSA, "AIR_CROSS_SSA") &&
+                   air_native_cross_enabled(f, AIR_OPT_FEATURE_CROSS_ALLOC, "AIR_CROSS_SSA_ALLOC");
+    int ax_licm = cross && allow_ax && cross->use_loop_invariants;
+    int licm = !(f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP) &&
+               (ax_licm || (f->x64_opt_flags &
+                   (AIR_X64_OPT_VIRTUAL_LICM | AIR_X64_OPT_PRIVATE_SCALE_LICM)));
+    (void)air_direct_ssa_optimize_ex(f, &ssa_ps, &dst, licm);
+    if (!simd && f->is_aot && !(f->x64_opt_flags & AIR_X64_OPT_NO_CFG_CLEANUP))
+      air_ssa_iv_sr(f, &ssa_ps);
+    if (!simd && allow_ax && !f->x64_gnu_setjmp && !f->abi_profile && !f->bc_fail_fn &&
+        x64_cross_try_mode(f, &direct_req, out, relocs, 0, &ssa_ps, NULL, csr_flags)) {
+      if (cross) {
+        *cross = direct_req;
+        cross->reused += dst.gvn_reused;
+        if (ax_licm) cross->licm_hoists += dst.licm_hoists;
+      }
+      if (f->x64_opt_stats) {
+        f->x64_opt_stats->ssa_folds += dst.sccp_consts + dst.gvn_reused +
+                                      dst.gvn_identities + dst.mem_forwarded;
+        f->x64_opt_stats->ssa_dead += dst.dce_erased + dst.phis_erased;
+        f->x64_opt_stats->licm_hoists += dst.licm_hoists;
+      }
+      air_pass_state_dispose(&ssa_ps);
+      return 1;
+    }
+    air_pass_state_dispose(&ssa_ps);
+    /* Fallback for opt-out / exotic ABI / setjmp / raw_asm: expand SSA edges cleanly and emit. */
+    if (!air_ssa_expand_edges(f))
+      return air_compile_fail(error, "SSA edge expansion failed", 0);
+  }
   X64CanonicalPrep p;
   if(!x64_canonical_prepare(f,error,cross,simd,&p))
     return x64_entry_core(f,out,relocs,error,cross,simd,NULL,0,NULL,NULL,csr_flags);

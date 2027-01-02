@@ -1,3 +1,4 @@
+#define AIR_COPROC_STRONG_SLOT 1
 #include "private.h"
 #include "air/ready_admission.h"
 #include "air/integer_lowering.h"
@@ -9,9 +10,59 @@
 #include "air/block_slp_f32.h"
 #include "air/tier.h"
 #include "air/coproc.h"
+#include "air/ssa_opt.h"
+#include "air/ssa_lower_ops.h"
+#include "air/ssa_vplan.h"
+#include "air/cfg_loop_idiom.h"
+#include "air/block_loop_unswitch.h"
 #if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY) && (!defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV)
 #include "unroll_jam.inc"
 #endif
+
+typedef enum {
+  AIR_CLONE_SYNC,      /* Synchronous compile: caller observer context remains live. */
+  AIR_CLONE_DEFERRED   /* Snapshot: outlives the original compilation frame. */
+} AirCloneLifetime;
+
+static int air_function_clone_owned(const AirFunction *src, AirFunction *dst,
+                                    AirCloneLifetime lifetime);
+
+/* Slot-based counted-loop matchers expect a positive test on the body
+ * edge. Normalize only the trial after VPlan, where all uses are local and
+ * the last compare has no consumer other than this terminator. */
+static void air_trial_positive_tests(AirFunction *f) {
+  if (f->branch_prob) return;
+  for (uint32_t k = 0; k < f->nb; k++) {
+    AirBlock *b = &f->block[k];
+    if (b->exit != AIR_JNZ || b->result + 1u != b->end) continue;
+    AirValue *cmp = &f->v[b->result];
+    if (cmp->op == AIR_ZERO && cmp->form == AIR_FORM_REG && !cmp->mode &&
+        air_int_width(f->v[cmp->a].type)) {
+      air_block_set_jnz(b, cmp->a, air_jnz_false(b, k), b->target);
+      continue;
+    }
+    if (cmp->op != AIR_ICMP || cmp->form != AIR_FORM_REG || cmp->mode ||
+        (unsigned)cmp->aux > AIR_CC_UGE) continue;
+    int inverse = (int)air_scev_invert_cc((AirCc)cmp->aux);
+    /* Recover an existing predicate when CIR emitted its negation solely
+     * for fallthrough. This also covers equality and reverse countdowns. */
+    unsigned id = b->result;
+    for (unsigned j = b->start; j < b->result; j++) {
+      const AirValue *v = &f->v[j];
+      if (v->op == AIR_ICMP && v->form == AIR_FORM_REG && !v->mode &&
+          v->a == cmp->a && v->b == cmp->b && v->aux == inverse) {
+        id = j;
+        break;
+      }
+    }
+    if (id == b->result) {
+      if (cmp->aux != AIR_CC_SGE && cmp->aux != AIR_CC_UGE && cmp->aux != AIR_CC_ULE)
+        continue;
+      cmp->aux = inverse;
+    }
+    air_block_set_jnz(b, id, air_jnz_false(b, k), b->target);
+  }
+}
 
 /* Assert builds re-run air_valid() on the output of internal transforms that
  * pass input_verified=1 (they already validated once, so this is a cheap
@@ -121,6 +172,56 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
       target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64)
     return air_compile_fail(error, "global-regalloc is an x86-64 option", 0);
   if (!input_verified && !f->skip_verify && !air_valid(f)) return air_compile_fail(error,"invalid AIR function",0);
+  if (f->ssa_mode) {
+    if (!input_verified && !f->skip_verify && !air_ssa_fn_verify(f))
+      return air_compile_fail(error, "invalid SSA AIR function", 0);
+    if (vectorize && f->loop_vectorize) {
+      AirPassState vp_ps;
+      air_pass_state_init(&vp_ps, f);
+      const AirLoopInfo *vp_li = air_ps_loops(&vp_ps);
+      const AirAaFacts *vp_aa = air_ps_aa(&vp_ps);
+      AirSsaVpPlan vp_plan;
+      if (vp_li && air_ssavp_analyze(f, vp_li, vp_aa, target, &vp_plan) &&
+          vp_plan.prefer_storage_op) {
+        (void)air_ssavp_execute_storage_fill(f, &vp_plan);
+      }
+      air_pass_state_dispose(&vp_ps);
+    }
+    /* x64 runs scalar optimization at AX entry. Until then keep the original
+     * affine expressions available to VPlan. Optimize early only if the
+     * target needs to expand the graph before that point. */
+    int lower_cisc = air_ssa_needs_cisc_lowering(f);
+    if (lower_cisc || air_has_svec(f) ||
+        (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64)) {
+      /* On x64 the AX entry owns LICM policy, including user opt-outs. */
+      (void)air_direct_ssa_optimize_ex(f, NULL, NULL,
+          target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64);
+      if (lower_cisc && !air_ssa_lower_cisc_ops(target, f))
+        return air_compile_fail(error, "SSA CISC op lowering failed", 0);
+    } else if (vectorize && f->loop_vectorize && f->nb > 1) {
+      AirPassState ps;
+      air_pass_state_init(&ps, f);
+      const AirFlow *flow = air_ps_flow_mode(&ps, 0);
+      if (flow && flow->idom) air_dssa_dce_and_phis(f, flow, NULL);
+      air_pass_state_dispose(&ps);
+    }
+    if (air_has_svec(f)) {
+      AirSvecMode sm = air_svec_target_mode(target, f);
+      unsigned svb = (sm == AIR_SVEC_MODE_X64_V512) ? 64u
+                   : (sm == AIR_SVEC_MODE_X64_V256) ? 32u
+                   : (sm == AIR_SVEC_MODE_X64_V128 || sm == AIR_SVEC_MODE_MEM_V128 ||
+                      sm == AIR_SVEC_MODE_A64_NEON) ? 16u : 0u;
+      if (!air_ssa_lower_svec_spans(f, svb))
+        return air_compile_fail(error, "SSA SVEC span tail lowering failed", 0);
+    }
+    if (target != AIR_TARGET_X64_SYSV && target != AIR_TARGET_X64_WIN64) {
+      if (!air_ssa_expand_edges(f))
+        return air_compile_fail(error, "SSA edge expansion failed", 0);
+    }
+  } else {
+    if (!air_ssa_lower_cisc_ops(target, f))
+      return air_compile_fail(error, "CISC op lowering failed", 0);
+  }
 #if AIR_DEBUG_VERIFY
   /* A transform that handed us input_verified=1 claims its output is valid.
    * Check the claim in assert builds instead of trusting it. */
@@ -251,29 +352,144 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
     /* The trial's AirVars are private. Reserve bounded space once for all
      * selected plans; subsequent VPlan copies borrow this same array. */
     if (!typed) {
-      if (!f->loop_vectorize || f->nvars > AIR_MAX_VALUES - AIR_VP_TRIAL_SLOTS) return 0;
-      AirVar *vars = realloc(f->vars, (f->nvars + AIR_VP_TRIAL_SLOTS) * sizeof *vars);
-      if (!vars) return 0;
-      f->vars = vars;
-      f->varcap = f->nvars + AIR_VP_TRIAL_SLOTS;
+      if (!f->loop_vectorize) return 0;
+      AirFunction ssa_exp = {0};
+      AirFunction *vp_src = f;
+      if (f->ssa_mode) {
+        /* Try VPlan-lite SIMD on a temporary expanded copy without mutating
+         * the unified SSA AirFunction; on decline, caller keeps direct SSA! */
+        if (!air_function_clone_owned(f, &ssa_exp, AIR_CLONE_SYNC)) return 0;
+        if (!air_ssa_expand_edges(&ssa_exp)) {
+          air_function_free(&ssa_exp);
+          return 0;
+        }
+        vp_src = &ssa_exp;
+      }
+      if (vp_src->nvars > AIR_MAX_VALUES - AIR_VP_TRIAL_SLOTS) {
+        if (vp_src == &ssa_exp) air_function_free(&ssa_exp);
+        return 0;
+      }
+      AirVar *vars = realloc(vp_src->vars, (vp_src->nvars + AIR_VP_TRIAL_SLOTS) * sizeof *vars);
+      if (!vars) {
+        if (vp_src == &ssa_exp) air_function_free(&ssa_exp);
+        return 0;
+      }
+      vp_src->vars = vars;
+      vp_src->varcap = vp_src->nvars + AIR_VP_TRIAL_SLOTS;
       AirFunction widened;
       AirVpTrial trial = {.count = 0};
-      if (!air_cv_counted_mode(f, &widened, target, &trial)) return 0;
-      int ok = widened.nvars > f->nvars &&
+      if (!air_cv_counted_mode(vp_src, &widened, target, &trial)) {
+        if (vp_src == &ssa_exp) air_function_free(&ssa_exp);
+        return 0;
+      }
+      int ok = widened.nvars > vp_src->nvars &&
           compile_impl_trial(ready,csr_flags,target, &widened, out, relocs, error, legalize, 0, 1, cross, 1);
       if (ok) {
         f->x64_frame_base_disp = widened.x64_frame_base_disp;
         for (unsigned i = 0; i < trial.count; ++i) fputs(trial.lines[i], stderr);
       }
-      air_vectorize_dispose(f, &widened);
+      air_vectorize_dispose(vp_src, &widened);
+      if (vp_src == &ssa_exp) air_function_free(&ssa_exp);
       return ok;
     }
     vectorize = 0;
   }
+  /* For direct-SSA functions with loops, try counted-loop vectorization,
+   * unroll-and-jam, bounded unroll, and F32 SLP on a temporary trial copy;
+   * if none apply, fall straight through with the untouched SSA AirFunction! */
+  if (f->ssa_mode && vectorize && f->is_aot && f->nb >= 2 &&
+      (f->loop_vectorize || f->enable_unroll || f->loop_idioms)) {
+    int has_loop_edge = 0;
+    for (unsigned k = 0; k < f->nb && !has_loop_edge; k++) {
+      const AirBlock *bk = &f->block[k];
+      if ((bk->exit == AIR_JMP || bk->exit == AIR_JNZ) && bk->target <= k) has_loop_edge = 1;
+      if (bk->exit == AIR_JNZ && air_jnz_false(bk, k) <= k) has_loop_edge = 1;
+    }
+    if (has_loop_edge) {
+      AirFunction trial_src = {0};
+      if (air_function_clone_owned(f, &trial_src, AIR_CLONE_SYNC) && air_ssa_expand_edges(&trial_src)) {
+        int handled = 0;
+        if (trial_src.loop_vectorize && !air_target_no_sse(&trial_src, target)) {
+          AirFunction widened;
+          if (air_vectorize_counted_loop(&trial_src, &widened, target)) {
+            AirFunction packed;
+            int use_packed = widened.is_aot && air_slp_f32_pack(&widened, &packed, target);
+            int ok = compile_impl_trial(ready, csr_flags, target, use_packed ? &packed : &widened,
+                                        out, relocs, error, legalize, 0, 1, NULL, 0);
+            if (use_packed) {
+              if (packed.vars != widened.vars) free((void *)packed.vars);
+              free(packed.v); free(packed.block); free(packed.block_lines);
+            }
+            air_vectorize_dispose(&trial_src, &widened);
+            if (ok) { f->x64_frame_base_disp = use_packed ? packed.x64_frame_base_disp : widened.x64_frame_base_disp; handled = 1; }
+            else if (error) *error = (AirCompileError){0};
+          }
+        }
+        if (!handled) air_trial_positive_tests(&trial_src);
+#if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY) && (!defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV)
+        if (!handled && trial_src.enable_unroll && target == AIR_TARGET_X64_SYSV && relocs && !simd &&
+            (trial_src.x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
+            air_function_feature_enabled(&trial_src, AIR_OPT_FEATURE_UNROLL_JAM)) {
+          AirFunction jtrial;
+          if (jam_copy(&trial_src, &jtrial)) {
+            AirX64OptStats stats = {0};
+            if (f->x64_opt_stats) stats = *f->x64_opt_stats;
+            AirMachineCode code = {0}; AirRelocs patches = {0};
+            int ok = compile_impl_trial(ready, csr_flags, target, &jtrial, &code, &patches, NULL, legalize, 0, 1, NULL, 0);
+            if (ok) f->x64_frame_base_disp = jtrial.x64_frame_base_disp;
+            air_function_free(&jtrial);
+            if (ok) { *out = code; *relocs = patches; handled = 1; }
+            else {
+              air_machine_code_dispose(&code); air_relocs_dispose(&patches);
+              if (f->x64_opt_stats) *f->x64_opt_stats = stats;
+            }
+          }
+        }
+#endif
+        if (!handled && trial_src.enable_unroll) {
+          AirFunction unrolled;
+          AirUnrollCaps caps = trial_src.heavy_opt ? air_unroll_caps_aggressive() : air_unroll_caps_default();
+          AirUnrollStats ust;
+          if (air_unroll_loop(&trial_src, &unrolled, &caps, &ust)) {
+            int ok = compile_impl_trial(ready, csr_flags, target, &unrolled, out, relocs, error, legalize, 0, 1, NULL, 0);
+            free(unrolled.v); free(unrolled.block); free(unrolled.block_lines);
+            if (ok) { f->x64_frame_base_disp = unrolled.x64_frame_base_disp; handled = 1; }
+            else if (error) *error = (AirCompileError){0};
+          }
+        }
+        if (!handled && trial_src.loop_vectorize && !air_target_no_sse(&trial_src, target)) {
+          AirFunction packed;
+          if (air_slp_f32_pack(&trial_src, &packed, target)) {
+            int ok = compile_impl_trial(ready, csr_flags, target, &packed, out, relocs, error, legalize, 0, 1, NULL, 0);
+            if (packed.vars != trial_src.vars) free((void *)packed.vars);
+            free(packed.v); free(packed.block); free(packed.block_lines);
+            if (ok) { f->x64_frame_base_disp = packed.x64_frame_base_disp; handled = 1; }
+            else if (error) *error = (AirCompileError){0};
+          }
+        }
+        if (!handled && !simd &&
+            (air_rewrite_loop_idioms(&trial_src) ||
+             (target == AIR_TARGET_X64_SYSV && air_loop_unswitch(&trial_src, NULL)))) {
+          handled = compile_impl_trial(ready, csr_flags, target, &trial_src, out, relocs,
+                                       error, legalize, 0, 0, NULL, 0);
+          if (handled) {
+            f->x64_frame_base_disp = trial_src.x64_frame_base_disp;
+            f->x64_clob_valid = trial_src.x64_clob_valid;
+            f->x64_clob_gpr = trial_src.x64_clob_gpr;
+            f->x64_clob_xmm = trial_src.x64_clob_xmm;
+          } else if (error) *error = (AirCompileError){0};
+        }
+        air_function_free(&trial_src);
+        if (handled) return 1;
+      } else {
+        air_function_free(&trial_src);
+      }
+    }
+  }
   /* Counted-loop vectorization runs before scalar unroll so vectorizable
    * counted loops get SIMD widening rather than being shadowed by scalar
    * unrolling; non-vectorizable constant-trip loops still unroll below. */
-  if (vectorize && f->loop_vectorize && !air_target_no_sse(f, target)) {
+  if (!f->ssa_mode && vectorize && f->loop_vectorize && !air_target_no_sse(f, target)) {
     AirFunction widened;
     if (air_vectorize_counted_loop(f,&widened,target)) {
       AirFunction packed;
@@ -283,6 +499,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
         if (packed.vars != widened.vars) free((void *)packed.vars);
         free(packed.v);
         free(packed.block);
+        free(packed.block_lines);
       }
       air_vectorize_dispose(f, &widened);
       if (ok) {
@@ -301,7 +518,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
    * The optional transform compiles a private copy; on failure the ordinary
    * path below runs unchanged. Recursive calls set vectorize=0 so a function
    * is unrolled at most once per compile. */
-  if (vectorize && f->enable_unroll) {
+  if (!f->ssa_mode && vectorize && f->enable_unroll) {
 #if !defined(__wasm__) && (!defined(AIR_E2K_ONLY) || !AIR_E2K_ONLY) && (!defined(AIR_NO_X64_SYSV) || !AIR_NO_X64_SYSV)
     if (target == AIR_TARGET_X64_SYSV && relocs && !simd && f->is_aot &&
         (f->x64_opt_flags & AIR_X64_OPT_AGGRESSIVE_AOT) &&
@@ -358,7 +575,7 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
     }
   }
 #endif
-  if (vectorize && f->is_aot && f->use_cfg_analysis && !air_target_no_sse(f, target) &&
+  if (!f->ssa_mode && vectorize && f->is_aot && f->use_cfg_analysis && !air_target_no_sse(f, target) &&
       (target==AIR_TARGET_X64_SYSV || target==AIR_TARGET_X64_WIN64 || target==AIR_TARGET_AARCH64)) {
     AirFunction widened;
     if (air_vectorize_frame_copy(f,&widened)) {
@@ -375,13 +592,14 @@ static int compile_impl_prepare(AirTarget target, AirFunction *f, AirMachineCode
   /* Multi-arch 4-lane F32 SLP (x64 SSE2/AVX, AArch64 NEON, Wasm SIMD128)
    * using air_aa_access_disjoint() for alias proofs. Runs in-place on a
    * private copy without shifting value/block indices. */
-  if (vectorize && f->is_aot && f->loop_vectorize && !air_target_no_sse(f, target)) {
+  if (!f->ssa_mode && vectorize && f->is_aot && f->loop_vectorize && !air_target_no_sse(f, target)) {
     AirFunction packed;
     if (air_slp_f32_pack(f, &packed, target)) {
       int ok = compile_impl_trial(ready,csr_flags,target, &packed, out, relocs, error, legalize, 0, 1,NULL,0);
       if (packed.vars != f->vars) free((void *)packed.vars);
       free(packed.v);
       free(packed.block);
+      free(packed.block_lines);
       if (ok) {
         f->x64_frame_base_disp = packed.x64_frame_base_disp;
         return 1;
@@ -1000,7 +1218,7 @@ int air_compile_batch(AirTarget target, AirFunction *const *fns,
      * consumer or optional trial performs a single-function solve. */
     air_compile_batch_clear(fns, count, NULL);
     int staged=target==AIR_TARGET_X64_SYSV&&count>=2u&&(csr_flags&AIR_CSR_TRUE_COHORT)&&
-        (csr_flags&AIR_CSR_CANONICAL)&&!air_get_coproc_ops();
+        (csr_flags&AIR_CSR_CANONICAL);
     if(staged){
       unsigned potential=0;
       if(relocs)for(unsigned i=0;i<count;++i)
@@ -1151,6 +1369,10 @@ void air_function_free(AirFunction *f) {
   free((void *)f->param_stack);
   free(f->obj_facts);
   free(f->call_effects);
+  free(f->edge_arg_off);
+  free(f->edge_args);
+  free(f->block_lines);
+  free(f->accesses);
   memset(f, 0, sizeof *f);
 }
 
@@ -1161,11 +1383,6 @@ static void *copy_array(const void *src, size_t count, size_t stride) {
   if (p) memcpy(p, src, bytes);
   return p;
 }
-
-typedef enum {
-  AIR_CLONE_SYNC,      /* Synchronous compile: caller observer context remains live. */
-  AIR_CLONE_DEFERRED   /* Snapshot: outlives the original compilation frame. */
-} AirCloneLifetime;
 
 /* One owner for every cloned array and its failure cleanup.  Deferred clones
  * drop scoped callbacks/analysis; same-call clones retain live observers.
@@ -1188,6 +1405,10 @@ static int air_function_clone_owned(const AirFunction *src, AirFunction *dst,
   w.param_stack = NULL;
   w.obj_facts = NULL; w.obj_fact_cap = 0;
   w.call_effects = NULL; w.call_effect_cap = 0;
+  w.edge_arg_off = NULL; w.edge_args = NULL;
+  w.edge_cap = 0; w.edge_arg_cap = 0;
+  w.block_lines = NULL; w.block_line_cap = 0;
+  w.accesses = NULL; w.access_cap = 0;
   w.precomputed_interf = NULL; w.precomputed_interf_nv = 0;
   w.precomputed_ssa = NULL; w.precomputed_ssa_nb = 0; w.precomputed_ssa_nv = 0;
   if (lifetime == AIR_CLONE_DEFERRED) {
@@ -1262,6 +1483,32 @@ static int air_function_clone_owned(const AirFunction *src, AirFunction *dst,
   if (!src->call_effects) w.ncall_effects = 0;
   AIR_CLONE_ARRAY(obj_facts, nobj_facts, obj_fact_cap);
   AIR_CLONE_ARRAY(call_effects, ncall_effects, call_effect_cap);
+  if (src->nedges && src->edge_arg_off) {
+    w.edge_arg_off = copy_array(src->edge_arg_off, (size_t)src->nedges + 1u, sizeof *w.edge_arg_off);
+    if (!w.edge_arg_off) goto fail;
+    w.edge_cap = src->nedges + 1u;
+  } else {
+    w.nedges = 0;
+  }
+  if (src->nedge_args && src->edge_args) {
+    w.edge_args = copy_array(src->edge_args, src->nedge_args, sizeof *w.edge_args);
+    if (!w.edge_args) goto fail;
+    w.edge_arg_cap = src->nedge_args;
+  } else {
+    w.nedge_args = 0;
+  }
+  if (src->block_lines && src->nb) {
+    w.block_lines = copy_array(src->block_lines, src->nb, sizeof *w.block_lines);
+    if (!w.block_lines) goto fail;
+    w.block_line_cap = src->nb;
+  }
+  if (src->naccesses && src->accesses) {
+    w.accesses = copy_array(src->accesses, (size_t)src->naccesses + 1u, sizeof *w.accesses);
+    if (!w.accesses) goto fail;
+    w.access_cap = src->naccesses + 1u;
+  } else {
+    w.naccesses = 0;
+  }
 #undef AIR_CLONE_ARRAY
   *dst = w;
   return 1;

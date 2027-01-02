@@ -257,8 +257,9 @@ static void bytecode_golden(void) {
 
   AirValue val[] = {{.op=AIR_IMM, .type=AIR_U64, .imm=UINT64_C(0x0102030405060708),
                      .a=42, .b=5, .c=9, .aux=-7, .line=111, .debug_location=56}};
-  AirBlock blk[] = {{.end=1, .exit=AIR_RET, .target=67, .line=121}};
-  AirFunction literal = {AIR_LITERAL(val, blk), .is_aot=1};
+  AirBlock blk[] = {{.end=1, .exit=AIR_RET, .target=67}};
+  int blines[] = {121};
+  AirFunction literal = {AIR_LITERAL(val, blk), .is_aot=1, .block_lines=blines, .block_line_cap=1};
   assert(air_bytecode_encode(&literal, &b, NULL) == AIR_BYTECODE_OK);
   assert(b.size == sizeof golden && !memcmp(golden, b.bytes, b.size)); /* drops metadata */
   air_bytecode_buffer_dispose(&b);

@@ -111,19 +111,20 @@ static void check_generated_forwarding(void) {
     {.op=AIR_IMM,.type=AIR_U64,.imm=37},
   };
   AirBlock b[] = {
-    {.end=1,.exit=AIR_JNZ,.target=3,.result=0,.line=200},
-    {.start=1,.end=1,.exit=AIR_JMP,.target=3,.line=201},
-    {.start=1,.end=2,.exit=AIR_RET,.result=1,.line=202},
-    {.start=2,.end=2,.exit=AIR_JMP,.target=4,.line=203},
-    {.start=2,.end=3,.exit=AIR_JMP,.target=6,.line=204},
-    {.start=3,.end=4,.exit=AIR_JMPI,.result=3,.line=205},
-    {.start=4,.end=5,.exit=AIR_RET,.result=4,.line=206},
+    {.end=1,.exit=AIR_JNZ,.target=3,.result=0},
+    {.start=1,.end=1,.exit=AIR_JMP,.target=3},
+    {.start=1,.end=2,.exit=AIR_RET,.result=1},
+    {.start=2,.end=2,.exit=AIR_JMP,.target=4},
+    {.start=2,.end=3,.exit=AIR_JMP,.target=6},
+    {.start=3,.end=4,.exit=AIR_JMPI,.result=3},
+    {.start=4,.end=5,.exit=AIR_RET,.result=4},
   };
+  int blines[] = {200, 201, 202, 203, 204, 205, 206};
   unsigned last[5], empty_next[7];
   unsigned exit_var[7]={UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,
                        UINT32_MAX,UINT32_MAX,UINT32_MAX};
   uint64_t exit_imm[7]={0};
-  AirFunction f={.v=v,.nv=5,.block=b,.nb=7,.argc=1};
+  AirFunction f={.v=v,.nv=5,.block=b,.nb=7,.argc=1,.block_lines=blines,.block_line_cap=7};
   AirAllocation a={.last=last};
   assert(air_valid(&f));
   for(unsigned k=0;k<f.nb;k++)air_liveness_block(&f,&a,&b[k]);
@@ -136,7 +137,7 @@ static void check_generated_forwarding(void) {
   assert(last[2] && v[2].op==AIR_X64_PAUSE && v[2].debug_location==81);
   assert(b[5].exit==AIR_JMPI && b[5].result==3 && v[3].aux==3 &&
          v[3].debug_location==83);
-  for(unsigned k=0;k<f.nb;k++)assert(b[k].line==200+(int)k);
+  for(unsigned k=0;k<f.nb;k++)assert(air_block_line(&f,k)==200+(int)k);
 }
 
 static void check_layout_order(void) {

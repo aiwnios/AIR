@@ -202,13 +202,13 @@ static AirTextProgram *production_fixture(void) {
   blocks[0]=(AirBlock){.start=0,.end=2,.exit=AIR_NEXT};
   blocks[1].start=2;
   /* Stable identity tags: unreachable-block cleanup renumbers blocks. */
-  for(unsigned i=0;i<f->nb;i++) blocks[i].line=(int)(1000+i);
+  for(unsigned i=0;i<f->nb;i++) air_block_set_line(f,i,(int)(1000+i));
   assert(air_valid(f));
   return p;
 }
 
 static unsigned tagged_block(const AirFunction *f, unsigned tag) {
-  for(unsigned k=0;k<f->nb;k++) if(f->block[k].line==(int)tag) return k;
+  for(unsigned k=0;k<f->nb;k++) if(air_block_line(f,k)==(int)tag) return k;
   return UINT32_MAX;
 }
 
@@ -335,7 +335,8 @@ static void check_positive(void) {
     if (k==RIGHT_TEST) { before.exit=AIR_JMP; before.result=0; }
     if (k==LEFT_TEST) { before.exit=AIR_NEXT; before.target=before.result=0; }
     assert(before.exit==after.exit && before.target==after.target && before.result==after.result &&
-           before.start==after.start && before.end==after.end && before.line==after.line);
+           before.start==after.start && before.end==after.end &&
+           air_block_line(orig,k)==air_block_line(edit,k));
   }
   for (unsigned i=0;i<1024;i++) {
     uint64_t n=input(i);

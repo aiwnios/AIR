@@ -32,6 +32,7 @@ typedef struct {
   AirFunction f;
   AirValue v[VALUES];
   AirBlock b[BLOCKS];
+  int block_lines[BLOCKS];
   AirVar vars[2];
   uint8_t abi[4];
 } Builder;
@@ -109,7 +110,10 @@ static unsigned body(Builder *b, Kind kind) {
 static void close(Builder *b, AirExit how, unsigned target, unsigned result) {
   unsigned k=b->f.nb++;
   CHECK(k < BLOCKS);
-  b->b[k]=(AirBlock){k?b->b[k-1].end:0,b->f.nv,result,target,how,300+(int)k};
+  b->f.block_lines=b->block_lines;
+  b->block_lines[k]=300+(int)k;
+  b->b[k]=(AirBlock){.start=k?b->b[k-1].end:0,.end=b->f.nv,
+                     .result=result,.target=target,.exit=how};
 }
 static void make(Builder *b, Shape shape, Kind kind, unsigned sign) {
   memset(b,0,sizeof *b);

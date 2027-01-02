@@ -1357,9 +1357,9 @@ static const char taken_text[] =
 
 static void taken_prep(AirFunction *f) {
   /* The fixture's intentional metadata contract. */
-  f->block[TK_VIA].line = 0;
-  f->block[TK_HOT].line = 621;
-  f->block[TK_EXIT].line = 622;
+  air_block_set_line(f, TK_VIA, 0);
+  air_block_set_line(f, TK_HOT, 621);
+  air_block_set_line(f, TK_EXIT, 622);
   f->v[f->block[TK_HOT].result].debug_location = 123;
 }
 

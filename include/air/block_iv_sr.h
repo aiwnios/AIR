@@ -664,7 +664,7 @@ static inline int air_ivsr_apply_loop(AirFunction *f, const AirScev *sc,
     }
 
     if (k == pre) {
-      int pline = b.line;
+      int pline = air_block_line(f, k);
       for (unsigned gi = 0; gi < ngroups; ++gi) {
         const AirIvSrGroup *gr = &groups[gi];
         unsigned init_v = 0;
@@ -700,7 +700,7 @@ static inline int air_ivsr_apply_loop(AirFunction *f, const AirScev *sc,
     }
 
     if (k == latch) {
-      int lline = b.line;
+      int lline = air_block_line(f, k);
       for (unsigned gi = 0; gi < ngroups; ++gi) {
         const AirIvSrGroup *gr = &groups[gi];
         unsigned vg = pos++;
@@ -768,14 +768,7 @@ static inline int air_ivsr_apply_loop(AirFunction *f, const AirScev *sc,
   return 0;
 }
 
-/* Run target-independent IV strength reduction on `f`.
- * Requires caller-owned heap storage (`f->vcap > 0`, `f->bcap > 0`, and
- * `f->varcap > 0` when `f->nvars > 0`). Returns 1 if any loop was transformed. */
-static inline int air_iv_sr_borrowed(AirFunction *f,
-                                     AirFlow *borrowed_g,
-                                     const AirLoopInfo *borrowed_li,
-                                     AirIvSrStats *stats) {
-  if (stats) *stats = (AirIvSrStats){0};
+static inline int air_ivsr_allowed(const AirFunction *f) {
   if (!f || !f->v || !f->block || !f->vcap || !f->bcap ||
       (f->nvars && !f->varcap) || f->nb < 2 || f->nb > AIR_IVSR_MAX_BLOCKS ||
       f->nv > AIR_IVSR_MAX_VALUES || f->nvars >= AIR_IVSR_MAX_VARS ||
@@ -789,7 +782,18 @@ static inline int air_iv_sr_borrowed(AirFunction *f,
     const char *e = getenv("AIR_NO_IV_SR");
     disabled = (e && *e && strcmp(e, "0")) ? 1 : 0;
   }
-  if (disabled) return 0;
+  return !disabled;
+}
+
+/* Run target-independent IV strength reduction on `f`.
+ * Requires caller-owned heap storage (`f->vcap > 0`, `f->bcap > 0`, and
+ * `f->varcap > 0` when `f->nvars > 0`). Returns 1 if any loop was transformed. */
+static inline int air_iv_sr_borrowed(AirFunction *f,
+                                     AirFlow *borrowed_g,
+                                     const AirLoopInfo *borrowed_li,
+                                     AirIvSrStats *stats) {
+  if (stats) *stats = (AirIvSrStats){0};
+  if (!air_ivsr_allowed(f)) return 0;
 
   if (!borrowed_g || !borrowed_li) {
     int has_back = 0;

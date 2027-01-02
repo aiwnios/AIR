@@ -173,8 +173,8 @@ static void fixture(Fixture *g,FixtureKind kind) {
   unsigned finish=lit(g,31);
   end(g,EXIT,AIR_RET,0,bin(g,AIR_XOR,sum,bin(g,AIR_ADD,tag,finish)));
 
-  g->b[HOT].line=111;
-  g->b[EXIT].line=112;
+  air_block_set_line(&g->f,HOT,111);
+  air_block_set_line(&g->f,EXIT,112);
   if(kind==PURE)g->v[g->b[HOT].result].debug_location=123;
   assert(air_valid(&g->f));
 }

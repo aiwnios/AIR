@@ -80,9 +80,17 @@ with tempfile.TemporaryDirectory() as temp:
         return sp.run(args, cwd=d, env=env, check=True, capture_output=True, timeout=90)
     run("gcc","-O2","unit.c","driver.c","-o","oracle")
     oracle = run("./oracle").stdout
-    def build(level, *args):
-        env = dict(os.environ, AIR_SHARED_CIR_TRACE="1")
+    # Retain-values measures VGET elimination on the slot importer. The
+    # direct importer should have no such traffic in the first place.
+    def build(level, *args, direct=False):
+        env = dict(os.environ, AIR_SHARED_CIR_TRACE="1", AIR_DIRECT_SSA=str(int(direct)),
+                   AIR_DIRECT_SSA_TRACE=str(int(direct)))
         proc = run(cc,level,*args,"-c","unit.c","-o","unit.o",env=env)
+        if direct:
+            for name in ("retain_join", "retain_call", "immutable_word", "immutable_memory"):
+                phis = r"\d+" if name == "immutable_memory" else r"[1-9]\d*"
+                assert re.search(rf"direct-ssa {name} blocks=\d+ vals=\d+ phis={phis} "
+                                 r"edge_args=\d+ nvars=0 vget=0 vset=0", proc.stderr.decode()), proc.stderr
         counts = {}
         pat = r"retain-values (\w+) enabled=(\d+) retained=(\d+) vget=(\d+) vset=(\d+) vars=(\d+) nv=(\d+) exports_retained=(\d+)"
         for name,*nums in re.findall(pat,proc.stderr.decode()):
@@ -112,9 +120,10 @@ with tempfile.TemporaryDirectory() as temp:
     alias,other = build("--air-tier3")
     assert heavy == alias and other == new
     for level in ("-O2","-O3","-O3-aggressive","--air-tier3"):
-        build(level)
-        run("gcc","-no-pie","unit.o","driver.c","-o","native")
-        assert run("./native").stdout == oracle, level
+        for direct in (False, True):
+            build(level, direct=direct)
+            run("gcc","-no-pie","unit.o","driver.c","-o","native")
+            assert run("./native").stdout == oracle, (level, direct)
     for level,extra in (("-O0",()),("-O2",()),("-O3-aggressive",("-g",)),
                         ("-O3-aggressive",("-fprofile-generate=hold.prof",)),
                         ("-O3-aggressive",("--air-schedule=fast",)),

@@ -182,6 +182,18 @@ static int x64ra_fixed_endpoints(X64Ra *p,const AirFunction *f,const X64Layout *
        p->bank.obj[p->map[e.producer]].cls||!x64ra_fixed(&p->bank,p->map[e.producer],e.lane-1u,
          x64ra_w(p,p->pb[e.consumer])))return 0;
   }
+  /* The SysV mover can call through a loaded pointer in any free lane.
+   * Bid for the last integer argument lane when unused to avoid staging the
+   * pointer before the outgoing shuffle. This is only a color preference. */
+  if(!AIR_X64_WIN64 && !L->abi.explicit_profile && !L->classic_pop)
+    for(unsigned i=0;i<f->nv;i++)if(f->v[i].op==AIR_CALL && p->parallel_call[i]){
+      const AirValue *v=f->v+i;
+      const AirCall *c=f->calls+v->aux;
+      if(c->is_short || !x64_ordinary_call_pack(c,c->is_sibling_tail||c->musttail) ||
+         f->v[v->a].op!=AIR_LOAD || !p->map[v->a] || c->nargs>=L->abi.n_int_args)continue;
+      unsigned reg=L->abi.int_args[L->abi.n_int_args-1u];
+      if(!x64ra_fixed(&p->bank,p->map[v->a],reg,x64ra_w(p,p->pb[i])))return 0;
+    }
   /* Incoming ARG has its hardware source independently of the colors of
    * its later users. The hard first-use mask still prevents clobbering
    * any not-yet-consumed distinct entry argument. */

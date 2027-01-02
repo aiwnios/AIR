@@ -2,6 +2,7 @@
 #pragma once
 #include "ir.h"
 #include "memory_ops.h"
+#include "op_meta.h"
 #include "simd.h"
 #include "canonicalize.h"
 #include "x64_bmi.h"
@@ -142,7 +143,12 @@ static inline int air_mode_arity(AirOp op, int aux) {
   case AIR_RAW_ASM:
   case AIR_X64_PAUSE:
   case AIR_SVEC_VL:
+  case AIR_PHI:
+  case AIR_FENCE:
     return 0;
+  case AIR_RESULT:
+  case AIR_ABS:
+  case AIR_TRUNC:
   case AIR_STACK_ALLOC:
   case AIR_SYSV_VA_START:
   case AIR_C_REG_GUARD:
@@ -227,7 +233,22 @@ static inline int air_mode_arity(AirOp op, int aux) {
   case AIR_SVEC_CMP_MASK:
   case AIR_SVEC_EXTRACT:
   case AIR_WASM_AOT_YIELD:
+  case AIR_MULWIDE:
+  case AIR_DIVREM:
+  case AIR_MIN:
+  case AIR_MAX:
+  case AIR_ANDN:
+  case AIR_ROT:
+  case AIR_TEST:
+  case AIR_CMP3:
+  case AIR_ADDR_INDEX:
     return 2;
+  case AIR_FIELD:
+    return aux == AIR_FIELD_INSERT ? 2 : 1;
+  case AIR_MEMLOGIC:
+    return 3;
+  case AIR_ADDC:
+  case AIR_SUBB:
   case AIR_SELECT:
   case AIR_FMA:
   case AIR_F80_BIN:case AIR_I128_BIN:case AIR_I128_SHIFT:
@@ -316,6 +337,9 @@ static inline int air_mode_has_side_effect(AirOp op, int aux) {
   case AIR_RAW_ASM:
   case AIR_PREFETCH:
   case AIR_X64_PAUSE:
+  case AIR_FENCE:
+  case AIR_MEMLOGIC:
+  case AIR_DIVREM:
   case AIR_SDIV:
   case AIR_UDIV:
   case AIR_SMOD:
@@ -373,9 +397,13 @@ static inline int air_value_has_result(const AirValue *v) {
          v->op != AIR_VA_COPY && v->op != AIR_VA_END && v->op != AIR_PREFETCH;
 }
 
-/* Operand range plus a real definition at the referenced id. */
+/* Operand range plus a real definition at the referenced id.
+ * In unified SSA mode (f->ssa_mode != 0), operands may reference dominating
+ * definitions in earlier blocks (checked by air_ssa_fn_verify). */
 static inline int air_operand_defined(const AirFunction *f, unsigned lo,
                                       unsigned use, unsigned id) {
+  if (f->ssa_mode)
+    return id < f->nv && air_value_has_result(&f->v[id]);
   return air_operand(lo, use, id) && air_value_has_result(&f->v[id]);
 }
 
@@ -654,12 +682,17 @@ static int air_valid(const AirFunction *f) {
   unsigned end = 0, switch_budget = AIR_MAX_VALUES;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if (b->start != end || b->end < end || b->end > f->nv)
+    unsigned ps = air_block_param_start(b);
+    if (ps != end || b->start < ps || b->end < b->start || b->end > f->nv)
       return 0;
+    for (unsigned i = ps; i < b->start; i++) {
+      if (f->v[i].op != AIR_PHI && f->v[i].op != AIR_NOP) return 0;
+    }
     for (unsigned i = b->start; i < b->end; i++) {
       const AirValue *v = &f->v[i];
-      int arity = air_mode_arity(v->op, v->aux);
-      if (arity < 0 || (unsigned)v->type >= AIR_TYPE_COUNT)
+      int arity = v->form ? air_val_inline_arity(v) : air_mode_arity(v->op, v->aux);
+      if (arity < 0 || (unsigned)v->type >= AIR_TYPE_COUNT || !air_op_mode_valid(v) ||
+          !air_val_access_valid(f, v))
         return 0;
       if (v->op == AIR_X64_ABS_ADDR32 && v->type!=AIR_I64 && v->type!=AIR_U64) return 0;
       if (v->op == AIR_SYSV_VA_START && !f->is_vararg) return 0;
@@ -1197,11 +1230,16 @@ static int air_valid(const AirFunction *f) {
       default:
         break;
       }
-      if (v->flags & (uint8_t)~AIR_VALUE_KNOWN_FLAGS)
-        return 0;
-      if (v->flags && v->op != AIR_NOP &&
-          (!air_op_allows_wrap_flags(v->op) || !air_int_width(v->type)))
-        return 0;
+      if (v->flags) {
+        AirOpMeta om = air_op_meta(v->op);
+        uint8_t allowed = f->ssa_mode ? om.valid_flags
+            : (uint8_t)(om.valid_flags & AIR_VALUE_KNOWN_FLAGS);
+        if ((v->flags & (uint8_t)~allowed) != 0)
+          return 0;
+        if ((v->flags & AIR_VALUE_KNOWN_FLAGS) && v->op != AIR_NOP &&
+            (!air_op_allows_wrap_flags(v->op) || !air_int_width(v->type)))
+          return 0;
+      }
       if (has_f32 && !air_f32_operands_valid(f,v,arity))
         return 0;
     }
@@ -1221,7 +1259,9 @@ static int air_valid(const AirFunction *f) {
     if ((b->exit == AIR_JMP || b->exit == AIR_JNZ) && b->target >= f->nb)
       return 0;
     if (b->exit == AIR_JNZ) {
-      if (b->flags & (uint8_t)~AIR_BLOCK_EXPLICIT_FALSE)
+      uint16_t allowed_bf = AIR_BLOCK_EXPLICIT_FALSE |
+          (f->ssa_mode ? (AIR_BLOCK_HAS_PARAMS | AIR_BLOCK_HAS_EDGES) : 0u);
+      if (b->flags & (uint16_t)~allowed_bf)
         return 0;
       if (!(b->flags & AIR_BLOCK_EXPLICIT_FALSE) && b->target_false)
         return 0;
@@ -1528,7 +1568,7 @@ static void air_liveness_block(const AirFunction *f, AirAllocation *alloc,
       if (c->has_vargc_val) air_liveness_use(alloc, c->vargc_val, i + 1);
       continue;
     }
-    case AIR_RAW_ASM: case AIR_BOUNDS_CHECK: case AIR_X64_PAUSE:
+    case AIR_RAW_ASM: case AIR_BOUNDS_CHECK: case AIR_X64_PAUSE: case AIR_FENCE:
     case AIR_WASM_TRY: case AIR_WASM_LONGJMP: case AIR_WASM_AOT_YIELD:
       bf |= AIR_BLK_HAS_BARRIER; break;
     case AIR_ADD: case AIR_SUB: case AIR_MUL:
@@ -2329,7 +2369,7 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
         if (lhs != p) v[0].op = AIR_NOP;
         if (rhs == p+1) v[1] = v[2]; else v[1].op = AIR_NOP;
         v[2] = (AirValue){.op=AIR_SELECT, .type=v[3].type, .a=head->result,
-                          .b=rhs, .c=lhs, .line=head->line};
+                          .b=rhs, .c=lhs, .line=air_block_line(f, k)};
         v[3].a = p+2;
       } else if (v[0].imm == v[2].imm) {
         v[1].op = v[2].op = AIR_NOP;
@@ -2337,7 +2377,7 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
       } else {
         v[1] = v[2];
         v[2] = (AirValue){.op = AIR_SELECT, .type = v[0].type, .a = head->result,
-                          .b = p + 1, .c = p, .line = head->line};
+                          .b = p + 1, .c = p, .line = air_block_line(f, k)};
         v[3].a = p + 2;
       }
     } else {
@@ -2374,9 +2414,9 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
       unsigned sel_id = y_hi - 1;
       f->v[sel_id] = (AirValue){.op = AIR_SELECT, .type = stype,
                                 .a = head->result, .b = val_yes, .c = val_no,
-                                .line = head->line};
+                                .line = air_block_line(f, k)};
       f->v[y_hi] = (AirValue){.op = AIR_VSET, .type = stype,
-                              .a = sel_id, .imm = slot, .line = head->line};
+                              .a = sel_id, .imm = slot, .line = air_block_line(f, k)};
     }
     head->end = no->start = no->end = yes->start = yes->end;
     head->exit = no->exit = yes->exit = AIR_NEXT;
@@ -2454,7 +2494,7 @@ static void air_convert_slot_diamonds(AirFunction *f, AirAllocation *a,
     uint64_t slot = vset_no->imm;
     uint32_t cond_id = bs.blocks[k].result;
     uint32_t val_no_id = vset_no->a, val_yes_id = vset_yes->a;
-    int line = head->line;
+    int line = air_block_line(f, k);
     /* Move arm ops (excluding their trailing VSETs) directly onto head in O(n1+n2). */
     int ok = 1;
     for (unsigned j = 0; j + 1 < n1 && ok; j++)
@@ -3714,7 +3754,7 @@ static int air_optimize_target_scratch(AirFunction *f, AirAllocation *alloc,
         block_last_vset = i;
         continue;
       }
-      if (v->op == AIR_CALL || v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE ||
+      if (v->op == AIR_CALL || v->op == AIR_RAW_ASM || v->op == AIR_X64_PAUSE || v->op == AIR_FENCE ||
           v->op == AIR_PIN_SET || v->op == AIR_PIN_ADDR) {
         forward_from = i + 1;
         block_last_vset = UINT32_MAX;
@@ -4303,7 +4343,7 @@ static inline void air_try_fuse_integer_select(const AirFunction *f,
     unsigned live_gap = 0;
     for (unsigned j = v->a + 1; j < i; j++) {
       const AirValue *u = &f->v[j];
-      if (u->op == AIR_CALL || u->op == AIR_RAW_ASM || u->op == AIR_X64_PAUSE || u->op == AIR_BOUNDS_CHECK)
+      if (u->op == AIR_CALL || u->op == AIR_RAW_ASM || u->op == AIR_X64_PAUSE || u->op == AIR_FENCE || u->op == AIR_BOUNDS_CHECK)
         return;
       int n = air_mode_arity(u->op, u->aux);
       if ((n >= 1 && u->a == v->a) || (n >= 2 && u->b == v->a) ||

@@ -55,11 +55,12 @@ static void build_branch_fn(AirFunction *f) {
     {.op = AIR_VGET, .type = AIR_I64, .imm = 1},                           /* 14 */
   };
   AirBlock blks[] = {
-    {.start = 0, .end = 4, .exit = AIR_JNZ, .result = 3, .target = 2, .line = 10},
-    {.start = 4, .end = 8, .exit = AIR_JMP, .target = 3, .line = 20},
-    {.start = 8, .end = 14, .exit = AIR_NEXT, .line = 30},
-    {.start = 14, .end = 15, .exit = AIR_RET, .result = 14, .line = 40},
+    {.start = 0, .end = 4, .exit = AIR_JNZ, .result = 3, .target = 2},
+    {.start = 4, .end = 8, .exit = AIR_JMP, .target = 3},
+    {.start = 8, .end = 14, .exit = AIR_NEXT},
+    {.start = 14, .end = 15, .exit = AIR_RET, .result = 14},
   };
+  int blines[] = {10, 20, 30, 40};
   AirVar vars[] = {
     {.type = AIR_I64},
     {.type = AIR_I64},
@@ -75,6 +76,7 @@ static void build_branch_fn(AirFunction *f) {
   f->bcap = f->nb;
   f->block = (AirBlock *)malloc(sizeof blks);
   memcpy(f->block, blks, sizeof blks);
+  for (unsigned bi = 0; bi < f->nb; bi++) air_block_set_line(f, bi, blines[bi]);
 
   f->nvars = (unsigned)(sizeof vars / sizeof vars[0]);
   f->vars = (AirVar *)malloc(sizeof vars);

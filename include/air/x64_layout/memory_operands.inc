@@ -366,7 +366,7 @@ static inline int x64_val_refs_id(const AirValue *v, unsigned id) {
     case AIR_NOP : case AIR_IMM : case AIR_ARG : case AIR_VGET :
     case AIR_FRAME_ADDR : case AIR_DATA_ADDR : case AIR_SHORT_ADDR :
     case AIR_LADDR : case AIR_PIN_ADDR : case AIR_PIN_GET :
-    case AIR_STACK_SAVE : case AIR_X64_PAUSE : case AIR_RAW_ASM :
+    case AIR_STACK_SAVE : case AIR_X64_PAUSE : case AIR_FENCE : case AIR_RAW_ASM :
     return 0;
     case AIR_COPY : case AIR_ZEXT : case AIR_SEXT : case AIR_ZERO :
     case AIR_NEG : case AIR_BNOT : case AIR_VSET : case AIR_PIN_SET :

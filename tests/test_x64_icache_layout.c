@@ -483,8 +483,8 @@ static void check_source_prob(void) {
   f.branch_prob=NULL;b[0].target=1;assert(!air_source_taken_hint(&f,0));
   b[0].target=2;f.nb=2;assert(!air_source_taken_hint(&f,0));
   f.nb=3;b[0].result=5;assert(air_source_taken_hint(&f,0)); /* pure value renumbering */
-  b[0].line=77;assert(!air_source_taken_hint(&f,0));
-  b[0].line=0;b[0].exit=AIR_JMP;assert(!air_source_taken_hint(&f,0));
+  int blines[3]={77,0,0};f.block_lines=blines;f.block_line_cap=3;assert(!air_source_taken_hint(&f,0));
+  blines[0]=0;b[0].exit=AIR_JMP;assert(!air_source_taken_hint(&f,0));
 }
 static uint32_t btb_random(uint32_t *s) {
   *s ^= *s << 13;

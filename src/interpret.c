@@ -1,6 +1,8 @@
 #include "scalar_profile.h"
 #include "air/bytecode.h"
 #include "air/block_ir.h"
+#include "air/tier.h"
+#include "air/ssa_lower_ops.h"
 #include "interpret_private.h"
 #include <stdlib.h>
 
@@ -167,6 +169,18 @@ static AirInterpretStatus air_interpret_memory_impl(const AirFunction *f,
                                                     uint64_t *result, int validate) {
   if (!result || !f || argc != f->argc || (argc && !args))
     return AIR_INTERPRET_INVALID;
+  if (f->ssa_mode) {
+    AirFunction tmp;
+    if (!air_function_clone(f, &tmp)) return AIR_INTERPRET_NO_MEMORY;
+    if (!air_ssa_fn_verify(&tmp) || !air_ssa_lower_cisc_ops(AIR_TARGET_X64_SYSV, &tmp) ||
+        !air_ssa_expand_edges(&tmp)) {
+      air_function_free(&tmp);
+      return AIR_INTERPRET_INVALID;
+    }
+    AirInterpretStatus st = air_interpret_memory_impl(&tmp, args, argc, fuel, guest_bytes, result, 1);
+    air_function_free(&tmp);
+    return st;
+  }
   AirInterpretStatus status = AIR_INTERPRET_OK;
   if (validate) {
     status = air_scalar_validate_memory(f, guest_bytes);
@@ -202,6 +216,14 @@ static AirInterpretStatus air_interpret_memory_impl(const AirFunction *f,
       uint64_t x = 0;
       switch (v->op) {
       case AIR_NOP: break;
+      case AIR_FENCE: {
+        unsigned ord = (unsigned)(v->mode & 0xfu);
+        if (ord == AIR_ORD_SEQ_CST) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        else if (ord == AIR_ORD_ACQ_REL) __atomic_thread_fence(__ATOMIC_ACQ_REL);
+        else if (ord == AIR_ORD_ACQUIRE) __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        else if (ord == AIR_ORD_RELEASE) __atomic_thread_fence(__ATOMIC_RELEASE);
+        break;
+      }
       case AIR_ARG: x = args[v->imm]; break;
       case AIR_IMM: x = v->imm; break;
       case AIR_COPY: x = a; break;

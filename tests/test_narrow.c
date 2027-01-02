@@ -451,7 +451,8 @@ static void native_i32_x64(void) {
   assert(air_target_native_i32(AIR_TARGET_WASM64));
   assert(air_target_native_i32(AIR_TARGET_WASM64_AUX));
   assert(air_target_native_i32(AIR_TARGET_S390X));
-  assert(air_target_native_i32(AIR_TARGET_E2K));
+  /* E2K guest lowering still widens i32 before target emission. */
+  assert(!air_target_native_i32(AIR_TARGET_E2K));
 
   /* Pure i32 arithmetic needs NO integer legalization on any native-i32 target. */
   const char *add32 = "air 3\nfn f i32 i32 i32\nblock 0\n"
@@ -465,7 +466,7 @@ static void native_i32_x64(void) {
   assert(!air_needs_integer_lowering_for(AIR_TARGET_WASM32, fn));
   assert(!air_needs_integer_lowering_for(AIR_TARGET_WASM64, fn));
   assert(!air_needs_integer_lowering_for(AIR_TARGET_S390X, fn));
-  assert(!air_needs_integer_lowering_for(AIR_TARGET_E2K, fn));
+  assert(air_needs_integer_lowering_for(AIR_TARGET_E2K, fn));
   /* Verify direct compilation of native i32/u32 ALU + var div + shift + cmp
    * succeeds across all enabled native-i32 backends without integer lowering. */
   {
@@ -488,7 +489,7 @@ static void native_i32_x64(void) {
 #endif
     };
     for (unsigned ti = 0; ti < sizeof tgts / sizeof *tgts; ti++) {
-      assert(!air_needs_integer_lowering_for(tgts[ti], mf));
+      assert(!!air_needs_integer_lowering_for(tgts[ti], mf) == (tgts[ti] == AIR_TARGET_E2K));
       AirMachineCode code = compile(mix32, tgts[ti]);
       assert(code.bytes && code.size > 0);
       air_machine_code_dispose(&code);

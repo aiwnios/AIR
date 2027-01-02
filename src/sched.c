@@ -36,6 +36,7 @@
 #include "air/block_aa.h"
 #include "air/pass_state.h"
 #include "air/closed_elf_labels.h"
+#include "air/ssa_edit.h"
 
 #include <limits.h>
 #include <assert.h>
@@ -2349,26 +2350,9 @@ static void sched_remap_operands(AirFunction *f, unsigned begin, unsigned end,
   }
 }
 
-/* A rewrite only creates space at the end of its own block: AIR value IDs,
- * including call operands and exit results, are block-local. Move a later
- * block into the accumulated gap once, just before it is visited. The suffix
- * not yet visited remains in its original coordinates. */
-static void eg_slide_block(AirFunction *f, AirBlock *b, AirAllocation *alloc,
-                           unsigned delta) {
-  unsigned start = b->start, end = b->end;
-  b->start -= delta;
-  b->end -= delta;
-  memmove(f->v + b->start, f->v + start, (size_t)(end - start) * sizeof *f->v);
-  if (air_exit_has_value(b->exit)) b->result -= delta;
-  sched_remap_operands(f, b->start, b->end, 0, 0, delta, NULL);
-  if (alloc && alloc->last) {
-    for (unsigned gid = start; gid < end; gid++) {
-      unsigned lv = alloc->last[gid];
-      alloc->last[gid - delta] = lv > delta ? lv - delta : 0;
-      if (alloc->uses) alloc->uses[gid - delta] = alloc->uses[gid];
-    }
-  }
-}
+/* Local slide-and-renumber (eg_slide_block) removed: AEGraph tombstones
+ * dead slots in place with air_make_nop() and air_schedule() packs live rows
+ * and edge tuples once via shared air_ssa_compact(). */
 
 static uint16_t ae_resolve_operand(AeGraph *ae, const AirFunction *f,
                                    unsigned op_gid, unsigned win_lo,
@@ -2583,16 +2567,13 @@ static int aegraph_optimize_region(AirFunction *f,
   }
 
   memcpy(&f->v[win_lo], ctx.out_v, ctx.nout * sizeof(AirValue));
-  if (saved) {
-    memmove(f->v + win_hi - saved, f->v + win_hi,
-            (size_t)(b->end - win_hi) * sizeof *f->v);
-    b->end -= saved;
-  }
+  for (unsigned j = win_lo + ctx.nout; j < win_hi; j++)
+    air_make_nop(&f->v[j]);
   for (unsigned i = 0; i < n; i++)
   if (orig_to_out[i] != SCHED_NONE) orig_to_out[i] += win_lo;
-  sched_remap_operands(f, win_hi - saved, b->end, win_lo, win_hi, saved, orig_to_out);
+  sched_remap_operands(f, win_hi, b->end, win_lo, win_hi, 0, orig_to_out);
   if (air_exit_has_value(b->exit))
-  b->result = sched_remap_id(b->result, win_lo, win_hi, saved, orig_to_out);
+  b->result = sched_remap_id(b->result, win_lo, win_hi, 0, orig_to_out);
 
   *saved_out = saved;
   if (stats) {
@@ -3094,16 +3075,12 @@ static int air_schedule_resolved(AirFunction *f, AirAllocation *alloc,
   SchedVarScratch var_scratch;
   sched_var_scratch_init(&var_scratch);
   int ok = 1;
+  uint8_t *eg_tomb = NULL;
   unsigned compacted = 0;
   int any_reordered = 0, any_egraph = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     AirBlock *b = &f->block[k];
-    if (compacted) eg_slide_block(f, b, alloc, compacted);
-    /* Finish closing earlier gaps even when later scratch allocation fails. */
-    if (!ok) {
-      if (!compacted) break;
-      continue;
-    }
+    if (!ok) break;
     unsigned len = b->end - b->start;
     if (len < 4) continue;
     if (stats) stats->blocks_considered++;
@@ -3175,11 +3152,10 @@ static int air_schedule_resolved(AirFunction *f, AirAllocation *alloc,
           unsigned we = ws + eg_win_max < reg_end ? ws + eg_win_max : reg_end;
           unsigned saved = 0;
           if (we - ws >= 4) {
-            unsigned shift = snapshot_len - len;
             int eg_rc = aegraph_optimize_region(f, k,
                                                b->start + ws, b->start + we,
-                                               window_target, last_use + ws + shift,
-                                               b->start + we + shift, &eg_scratch,
+                                               window_target, last_use + ws,
+                                               b->start + we, &eg_scratch,
                                                &saved, stats);
             if (eg_rc < 0) {
               ok = 0;
@@ -3188,13 +3164,16 @@ static int air_schedule_resolved(AirFunction *f, AirAllocation *alloc,
             if (eg_rc > 0) {
               egraph_changed = 1;
               if (saved > 0) {
+                if (!eg_tomb) eg_tomb = (uint8_t *)calloc(f->nv ? f->nv : 1u, 1);
+                if (eg_tomb) {
+                  unsigned w_end = b->start + we;
+                  for (unsigned j = w_end - saved; j < w_end; j++) eg_tomb[j] = 1;
+                }
                 compacted += saved;
-                len -= saved;
-                reg_end -= saved;
               }
             }
           }
-          ws = we - saved;
+          ws = we;
         }
         pos_in_blk = reg_end;
       }
@@ -3214,22 +3193,14 @@ static int air_schedule_resolved(AirFunction *f, AirAllocation *alloc,
      * This view borrows the arrays; never dispose it or mutate cached facts. */
     AirAaFacts aa_view;
     const AirAaFacts *window_aa = aa;
-    if (aa && aa->value_root && (compacted || egraph_changed)) {
+    if (aa && aa->value_root && egraph_changed) {
       aa_view = *aa;
-      if (egraph_changed || compacted >= aa_view.nvalues) {
-        aa_view.nvalues = 0;
-      } else {
-        aa_view.nvalues -= compacted;
-        aa_view.value_root += compacted;
-        aa_view.value_exact += compacted;
-        aa_view.value_offset += compacted;
-      }
+      aa_view.nvalues = 0;
       window_aa = &aa_view;
     }
-    /* A certificate names specific pre-extraction AIR IDs too. Shallow
-     * opcode fingerprints alone cannot establish that their inputs survived
-     * a renumbering. Don't consult it for a moved/rewritten block. */
-    if (compacted || egraph_changed) {
+    /* A certificate names specific pre-extraction AIR IDs too. Without
+     * global sliding, untouched blocks keep their exact IDs and certificates. */
+    if (egraph_changed) {
       effective.hazard_certs = NULL;
       effective.nhazard_certs = 0;
     }
@@ -3383,6 +3354,18 @@ static int air_schedule_resolved(AirFunction *f, AirAllocation *alloc,
       /* AirSwitch/AirSwitchCase and AirRawAsm carry no AirValue indices.
        * Certified ELF labels remain block-leading memory barriers. */
       memcpy(f->v + b->start, tmp_v, len * sizeof *tmp_v);
+      if (eg_tomb) {
+        uint8_t *t_tmp = (uint8_t *)calloc(len, 1);
+        if (t_tmp) {
+          for (unsigned j = 0; j < len; j++) {
+            unsigned dst_i = old_to_new[j];
+            if (dst_i >= b->start && dst_i < b->end)
+              t_tmp[dst_i - b->start] = eg_tomb[b->start + j];
+          }
+          memcpy(eg_tomb + b->start, t_tmp, len);
+          free(t_tmp);
+        }
+      }
       sched_remap_operands(f, b->start, b->end, b->start, b->end, 0, old_to_new);
       if (air_exit_has_value(b->exit))
       b->result = sched_remap_id(b->result, b->start, b->end, 0, old_to_new);
@@ -3392,13 +3375,19 @@ static int air_schedule_resolved(AirFunction *f, AirAllocation *alloc,
   }
 
   if (compacted) {
-    f->nv -= compacted;
-    if (alloc && alloc->last) {
-      memset(alloc->last + f->nv, 0, (size_t)compacted * sizeof *alloc->last);
-      if (alloc->uses)
-      memset(alloc->uses + f->nv, 0, (size_t)compacted * sizeof *alloc->uses);
+    unsigned old_nv = f->nv;
+    if (!air_ssa_compact_ex(f, NULL, eg_tomb, NULL, NULL)) ok = 0;
+    else if (alloc && alloc->last) {
+      for (unsigned k = 0; k < f->nb; k++)
+        air_liveness_block(f, alloc, &f->block[k]);
+      if (old_nv > f->nv) {
+        memset(alloc->last + f->nv, 0, (size_t)(old_nv - f->nv) * sizeof *alloc->last);
+        if (alloc->uses)
+          memset(alloc->uses + f->nv, 0, (size_t)(old_nv - f->nv) * sizeof *alloc->uses);
+      }
     }
   }
+  free(eg_tomb);
   sched_var_scratch_free(&var_scratch);
   free(eg_scratch);
   if (in_loop&&in_loop!=in_loop_buf) free(in_loop);

@@ -1158,7 +1158,7 @@ static int pgo_instrument_cb(AirFunction *f,
     if (v_ptr == UINT32_MAX || v_ptr < new_start || v_ptr >= out.nv)
       goto fail;
 
-    int line = ob->line;
+    int line = air_block_line(f, k);
     unsigned v_one = air_pgo_emit_value(&out, (AirValue){
         .op = AIR_IMM, .type = AIR_U64, .imm = 1u, .line = line});
     if (v_one == UINT32_MAX) goto fail;
@@ -1261,7 +1261,7 @@ static unsigned pgo_emit_direct_ptr(void *ctx, AirFunction *f,
       .op = AIR_IMM,
       .type = AIR_U64,
       .imm = addr,
-      .line = f->block[block_idx].line,
+      .line = air_block_line(f, block_idx),
   });
 }
 
@@ -1825,7 +1825,7 @@ unsigned air_pgo_emit_counter_ptr(void *ctx, AirFunction *f,
   const AirPgoCounterPtrCtx *pc = (const AirPgoCounterPtrCtx *)ctx;
   if (!pc || pc->data_idx < 0 || !f || !f->block || block_idx >= f->nb)
     return UINT32_MAX;
-  int line = f->block[block_idx].line;
+  int line = air_block_line(f, block_idx);
   unsigned v_slot = air_pgo_emit_value(f, (AirValue){
       .op = AIR_DATA_ADDR,
       .type = AIR_I64,

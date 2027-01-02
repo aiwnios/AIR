@@ -4262,7 +4262,7 @@ static int generate(Emitter *e) {
       if (!value(e, i, b->end, &condition, fuse)) { free(in_deg); free(loop_hdr); return 0; }
     }
     if (tail_done) continue;
-    e->line = (unsigned)b->line;
+    e->line = (unsigned)air_block_line(f, k);
     /* Predicated if-conversion: fold single-arm skips (if (c) { body }) and
      * 2-arm diamonds (if (c) { A } else { B }) into the same VLIW region for
      * both explicit 2-target AIR_JNZ polarities, eliminating ibranch (+6c). */

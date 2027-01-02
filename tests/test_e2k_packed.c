@@ -32,6 +32,7 @@ typedef struct {
   AirFunction f;
   AirValue v[NV];
   AirBlock b[NB];
+  int block_lines[NB];
   AirVar vars[1];
   uint8_t abi[4];
 } Builder;
@@ -146,7 +147,10 @@ static unsigned cmp(Builder *b,AirCc cc,unsigned a,unsigned c) {
 static void close_block(Builder *b,AirExit how,unsigned t,unsigned r) {
   unsigned k=b->f.nb++;
   CHECK(k<NB);
-  b->b[k]=(AirBlock){k?b->b[k-1].end:0,b->f.nv,r,t,how,600+(int)k};
+  b->f.block_lines=b->block_lines;
+  b->block_lines[k]=600+(int)k;
+  b->b[k]=(AirBlock){.start=k?b->b[k-1].end:0,.end=b->f.nv,
+                     .result=r,.target=t,.exit=how};
 }
 
 /* Scalar SWAR implements the exact same 16-byte read/read/write snapshot.

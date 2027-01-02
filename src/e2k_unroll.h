@@ -373,11 +373,13 @@ static unsigned e2k_loop_emit(AirFunction *w, AirValue v) {
 
 static void e2k_loop_block(AirFunction *w, unsigned start, AirExit how,
                            unsigned target, unsigned result, int line) {
-  w->block[w->nb++] = (AirBlock){start, w->nv, result, target, how, line};
+  if (w->block_lines) w->block_lines[w->nb] = line;
+  w->block[w->nb++] = (AirBlock){.start=start, .end=w->nv, .result=result,
+                               .target=target, .exit=how};
 }
 
 static void e2k_loop_dispose(AirFunction *w) {
-  free(w->v); free(w->block); free(w->vars); free(w->calls); free(w->call_args);
+  free(w->v); free(w->block); free(w->block_lines); free(w->vars); free(w->calls); free(w->call_args);
 }
 
 static int e2k_loop_copy_storage(const AirFunction *f, AirFunction *w, unsigned limit,
@@ -391,15 +393,20 @@ static int e2k_loop_copy_storage(const AirFunction *f, AirFunction *w, unsigned 
   }
   w->v = malloc(limit*sizeof *w->v);
   w->block = malloc(bcap*sizeof *w->block);
+  w->block_lines = f->block_lines ? calloc(bcap, sizeof *w->block_lines) : NULL;
+  w->block_line_cap = w->block_lines ? bcap : 0;
   w->vars = f->nvars ? malloc(f->nvars*sizeof *w->vars) : NULL;
   w->calls = f->ncalls ? malloc(f->ncalls*sizeof *w->calls) : NULL;
   w->call_args = f->ncall_args ? malloc(f->ncall_args*sizeof *w->call_args) : NULL;
-  if (!w->v || !w->block || (f->nvars && !w->vars) || (f->ncalls && !w->calls) ||
+  if (!w->v || !w->block || (f->block_lines && !w->block_lines) ||
+      (f->nvars && !w->vars) || (f->ncalls && !w->calls) ||
       (f->ncall_args && !w->call_args)) {
     e2k_loop_dispose(w);
     return 0;
   }
   memcpy(w->block, f->block, f->nb*sizeof *w->block);
+  if (w->block_lines)
+    for (unsigned k = 0; k < f->nb; k++) w->block_lines[k] = air_block_line(f, k);
   if (w->vars) memcpy(w->vars, f->vars, f->nvars*sizeof *w->vars);
   if (w->calls) memcpy(w->calls, f->calls, f->ncalls*sizeof *w->calls);
   if (w->call_args) memcpy(w->call_args, f->call_args, f->ncall_args*sizeof *w->call_args);
@@ -508,14 +515,14 @@ static int e2k_loop_copy(const AirFunction *f, const E2kLoop *l, unsigned factor
                          , int hard
 #endif
                         ) {
-  const AirBlock *body = f->block+l->body, *test = f->block+l->test;
+  const AirBlock *body = f->block+l->body;
   const unsigned length = body->end-body->start;
   const unsigned limit = f->nv + E2K_UNROLL_GUARD_VALUES + factor*length +
                          E2K_UNROLL_LATCH_VALUES;
   if (!e2k_loop_copy_storage(f, w, limit, f->nb+E2K_UNROLL_EXTRA_BLOCKS)) return 0;
   memcpy(w->v, f->v, f->nv*sizeof *w->v);
 
-  int line = test->line;
+  int line = air_block_line(f, l->test);
   AirCc enough_cc = AIR_CC_UGT;
 #if AIR_EXPERIMENTAL_E2K_PACKED
   /* When the original entry is the separate pre-test, the scalar tail

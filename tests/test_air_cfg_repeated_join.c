@@ -286,7 +286,7 @@ int main(void) {
   assert(n1->block[JOIN].exit==AIR_JNZ);
   n2->block[JOIN]=gold->block[JOIN];
   /* Stable identity tags: unreachable-block cleanup renumbers blocks. */
-  for(unsigned k=0;k<n1->nb;k++) n1->block[k].line=(int)(1000+k);
+  for(unsigned k=0;k<n1->nb;k++) air_block_set_line(n1,k,(int)(1000+k));
   size_t l1,l2;
   uint64_t (*f1)(uint64_t,uint64_t,uint64_t)=native_image(n1,&l1);
   uint64_t (*f2)(uint64_t,uint64_t,uint64_t)=native_image(n2,&l2);
@@ -294,8 +294,8 @@ int main(void) {
    * generated rule must actually fire during default native compilation. */
   unsigned join=UINT32_MAX, truth=UINT32_MAX;
   for(unsigned k=0;k<n1->nb;k++) {
-    if(n1->block[k].line==(int)(1000+JOIN)) join=k;
-    if(n1->block[k].line==(int)(1000+TRUE_BODY)) truth=k;
+    if(air_block_line(n1,k)==(int)(1000+JOIN)) join=k;
+    if(air_block_line(n1,k)==(int)(1000+TRUE_BODY)) truth=k;
   }
   assert(join!=UINT32_MAX && truth!=UINT32_MAX &&
          n1->block[join].exit==AIR_JMP && n1->block[join].target==truth);

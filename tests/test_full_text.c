@@ -179,6 +179,18 @@ static void all_opcodes(void) {
       n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
         "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
         "2 = atomic_cas u64 0 1 1 8 0\nret 2\n");
+    if (op == AIR_RESULT)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = mulwide u64 0 0 0 0 0\n"
+        "2 = result u64 1 0 0 1 0\nret 2\n");
+    if (op == AIR_FIELD)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = imm u64 0 0 0 0 7\n"
+        "2 = field u64 0 0 0 8 0\nret 2\n");
+    if (op == AIR_MEMLOGIC)
+      n = snprintf(text,sizeof text,"air 3\nfn f u64 u64 u64\nblock 0\n"
+        "0 = arg u64 0 0 0 0 0\n1 = arg u64 0 0 0 0 1\n"
+        "2 = memlogic u64 0 1 0 0 8\nret 0\n");
     /* Typed semantic records have exact operand, carrier and aux contracts.
        Generic unused fields must be zero; these are not native opcodes. */
     switch (op) {

@@ -574,15 +574,19 @@ void *alloca(unsigned long n) { return (void*)(n+70); }
                             f"--disassemble={func}", "fixed-frame-remat", stdout=sp.PIPE).stdout
                 ops = [line.split("\t")[-1].split() for line in shape.splitlines() if "\t" in line]
                 moves = [op[1].split(",") for op in ops if len(op) == 2 and op[0].startswith("mov")]
+                # Rematerialized frame addresses fold to disp(%rbp).
+                def memory(operand):
+                    return operand.startswith("(") or operand.endswith("(%rbp)")
                 stores = {dst for src, dst in (m for m in moves if len(m) == 2)
-                          if src.startswith("%") and dst.startswith("(")}
+                          if src.startswith("%") and memory(dst)}
                 # The changing branch writes the long value 20. It may now
                 # use a qword immediate store instead of materializing a GPR.
                 stores.update(args.split(",", 1)[1] for op, args in
                               (row for row in ops if len(row) == 2)
-                              if op == "movq" and args.startswith(("$0x14,(", "$20,(")))
+                              if op == "movq" and args.startswith(("$0x14,", "$20,"))
+                              and memory(args.split(",", 1)[1]))
                 reloads = {src for src, dst in (m for m in moves if len(m) == 2)
-                           if dst.startswith("%") and src.startswith("(")}
+                           if dst.startswith("%") and memory(src)}
                 assert stores & reloads, shape
             bf_shape = run("objdump", "-d", "--no-show-raw-insn",
                            "--disassemble=volatile_bitfield_pair", "fixed-frame-remat",

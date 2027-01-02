@@ -1945,7 +1945,9 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
   const AirBlock *h = &f->block[header];
   if (h->exit != AIR_JNZ || h->target >= f->nb) return 0;
   unsigned done = h->target, body = air_jnz_false(h, header);
-  if (body >= f->nb || air_lid_has_member(&members, done) || !air_lid_has_member(&members, body) ||
+  int positive = air_lid_has_member(&members, done);
+  if (positive) { unsigned tmp = done; done = body; body = tmp; }
+  if (done >= f->nb || body >= f->nb || air_lid_has_member(&members, done) || !air_lid_has_member(&members, body) ||
       !air_flow_only_reachable_pred(&proof->flow, body, header))
   return 0;
   unsigned latch = UINT_MAX;
@@ -1977,7 +1979,9 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
   if (cond >= f->nv) return 0;
   air_lid_use(&used, cond);
   const AirValue *cv = &f->v[cond];
-  if (cv->op == AIR_ZERO) {
+  if (positive) {
+    if (cv->op != AIR_ICMP || cv->aux != AIR_CC_ULT) return 0;
+  } else if (cv->op == AIR_ZERO) {
     unsigned cmp = cv->a;
     air_lid_use(&used, cmp);
     if (cmp >= f->nv) return 0;
@@ -2005,7 +2009,9 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
     air_lid_use(&used, i);
     air_lid_use(&used, v->a);
   }
-  if (copy_slot == UINT_MAX) return 0;
+  /* A lowered SSA induction PHI already provides the same value to
+   * the header, load and latch until the latch writes its increment. */
+  if (copy_slot == UINT_MAX) copy_slot = iv;
   if (!air_lid_block_marked(f, h, &used)) return 0;
 
   unsigned init;
@@ -2086,13 +2092,24 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
 
   /* Found: result = address, then jump to done. Done: return result. */
   const AirBlock *fb = &f->block[found];
-  if (fb->exit != AIR_JMP || fb->target != done) return 0;
+  if (fb->exit != AIR_JMP) return 0;
+  unsigned miss = AIR_FLOW_NONE;
+  if (fb->target != done) {
+    /* The other arm of an SSA result PHI can have a split edge which
+     * initializes the miss result to null. Prove that exact tuple. */
+    miss = done;
+    done = fb->target;
+    if (done >= f->nb || f->block[miss].exit != AIR_JMP ||
+        f->block[miss].target != done ||
+        !air_flow_only_reachable_pred(&proof->flow, miss, header)) return 0;
+  }
   AirLoopIdiomUsed fused = {{0}};
   unsigned result_slot = UINT_MAX;
   for (unsigned i = fb->start; i < fb->end; i++) {
     const AirValue *v = &f->v[i];
     if (v->op == AIR_VSET) {
       if (result_slot != UINT_MAX) return 0;
+      if (f->v[v->a].op != AIR_VGET || f->v[v->a].imm != f->v[addr_set].imm) return 0;
       result_slot = v->imm;
       air_lid_use(&fused, i);
       air_lid_use(&fused, v->a);
@@ -2101,6 +2118,13 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
   if (result_slot == UINT_MAX || result_slot == iv || result_slot == copy_slot ||
       !air_lid_block_marked(f, fb, &fused))
   return 0;
+  if (miss != AIR_FLOW_NONE) {
+    const AirBlock *mb = &f->block[miss];
+    if (mb->end - mb->start != 2u) return 0;
+    const AirValue *zero = &f->v[mb->start], *set = zero + 1;
+    if (zero->op != AIR_IMM || zero->imm || zero->aux || zero->symbol_kind ||
+        set->op != AIR_VSET || set->imm != result_slot || set->a != mb->start) return 0;
+  }
   const AirBlock *db = &f->block[done];
   AirLoopIdiomUsed dused = {{0}};
   unsigned root;
@@ -2120,7 +2144,7 @@ static inline int air_lid_match_search_copy_cfg(const AirFunction *f, unsigned h
       const AirValue *v = &f->v[i];
       if (v->op != AIR_VSET) continue;
       if (v->imm == base_slot || v->imm == needle_slot || v->imm == count_slot ||
-          (v->imm == copy_slot && j != header))
+          (v->imm == copy_slot && j != (copy_slot == iv ? latch : header)))
       return 0;
     }
   }

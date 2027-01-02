@@ -3,6 +3,8 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 #include "air/hazard_certificate.h"
 #include "abi_profile.h"
 #include "features.h"
@@ -226,18 +228,113 @@ typedef enum {
   AIR_SYMBOL_X64_GOTPCRELX = 4
 } AirSymbolKind;
 
-/* Arithmetic wrap-guarantee flags carried on AirValue.flags (uses existing
- * trailing struct padding — zero sizeof(AirValue) growth). Valid only on
- * integer ADD, SUB, MUL, NEG, and SHL. Macros match #ifdef checks in SCEV. */
-#define AIR_FLAG_NSW   (1u << 0) /* No Signed Wrap at value width */
-#define AIR_FLAG_NUW   (1u << 1) /* No Unsigned Wrap at value width */
-#define AIR_FLAG_NSW32 (1u << 2) /* No 32-bit Signed Wrap (on 64-bit carrier) */
+/* Arithmetic wrap-guarantee & semantic flags carried on AirValue.flags.
+ * Valid wrap flags on ADD, SUB, MUL, NEG, SHL; saturating/checked/exact flags
+ * distinguish modes cleanly without inflating sizeof(AirValue). */
+#define AIR_FLAG_NSW       (1u << 0) /* No Signed Wrap at value width */
+#define AIR_FLAG_NUW       (1u << 1) /* No Unsigned Wrap at value width */
+#define AIR_FLAG_NSW32     (1u << 2) /* No 32-bit Signed Wrap (on 64-bit carrier) */
+#define AIR_FLAG_SAT       (1u << 3) /* Saturating integer arithmetic */
+#define AIR_FLAG_CHECKED   (1u << 4) /* Checked overflow (paired with AIR_RESULT) */
+#define AIR_FLAG_EXACT     (1u << 5) /* Exact division / FMA (no contraction) */
+#define AIR_FLAG_CONTRACT  (1u << 6) /* Permitted FP contraction */
+#define AIR_FLAG_CAS_WEAK  (1u << 7) /* Weak CAS (may fail spuriously on equality) */
 #define AIR_VALUE_KNOWN_FLAGS (AIR_FLAG_NSW | AIR_FLAG_NUW | AIR_FLAG_NSW32)
+#define AIR_VALUE_ALL_FLAGS   0xffu
 
 static inline int air_op_allows_wrap_flags(AirOp op) {
   return op == AIR_ADD || op == AIR_SUB || op == AIR_MUL ||
-         op == AIR_NEG || op == AIR_SHL;
+         op == AIR_NEG || op == AIR_SHL || op == AIR_ADDC || op == AIR_SUBB;
 }
+
+/* Semantic operand forms encoded in AirValue.form (u16):
+ *   bits [2:0] = AirFormKind (0=reg/val, 1=imm, 2=base+disp, 3=indexed, 4=mem-mem, 5=span)
+ *   bits [4:3] = index scale log2 (0=x1, 1=x2, 2=x4, 3=x8)
+ *   bits [6:5] = index extension (0=none/64, 1=zext32, 2=sext32, 3=zext16)
+ *   bit  [7]   = has_index (1 if index operand active)
+ *   bits [15:8]= sub-form hints (e.g. folded load into ALU operand) */
+typedef enum {
+  AIR_FORM_REG       = 0,
+  AIR_FORM_IMM       = 1,
+  AIR_FORM_BASE_DISP = 2,
+  AIR_FORM_INDEXED   = 3,
+  AIR_FORM_MEM_MEM   = 4,
+  AIR_FORM_SPAN      = 5
+} AirFormKind;
+
+typedef enum {
+  AIR_IDX_EXT_NONE   = 0,
+  AIR_IDX_EXT_ZEXT32 = 1,
+  AIR_IDX_EXT_SEXT32 = 2,
+  AIR_IDX_EXT_ZEXT16 = 3
+} AirIdxExt;
+
+enum {
+  AIR_FORM_FLAG_FOLDED_MEM = 1u << 8
+};
+
+static inline uint16_t air_form_pack(AirFormKind kind, unsigned scale_log2,
+                                     AirIdxExt idx_ext, int has_index) {
+  return (uint16_t)(((unsigned)kind & 7u) |
+                    ((scale_log2 & 3u) << 3) |
+                    (((unsigned)idx_ext & 3u) << 5) |
+                    ((has_index ? 1u : 0u) << 7));
+}
+static inline AirFormKind air_form_kind(uint16_t form) { return (AirFormKind)(form & 7u); }
+static inline unsigned air_form_scale_log2(uint16_t form) { return (form >> 3) & 3u; }
+static inline unsigned air_form_scale(uint16_t form) { return 1u << ((form >> 3) & 3u); }
+static inline AirIdxExt air_form_idx_ext(uint16_t form) { return (AirIdxExt)((form >> 5) & 3u); }
+static inline int air_form_has_index(uint16_t form) { return (form >> 7) & 1u; }
+
+/* Modes for CISC & z/Architecture-inspired opcodes (carried in AirValue.mode). */
+typedef enum { AIR_MODE_UNSIGNED = 0, AIR_MODE_SIGNED = 1 } AirSignMode;
+typedef enum { AIR_ROT_LEFT = 0, AIR_ROT_RIGHT = 1 } AirRotMode;
+typedef enum { AIR_FIELD_EXTRACT_U = 0, AIR_FIELD_EXTRACT_S = 1, AIR_FIELD_INSERT = 2 } AirFieldMode;
+typedef enum { AIR_TEST_ANY = 0, AIR_TEST_ALL = 1, AIR_TEST_NONE = 2 } AirTestMode;
+typedef enum { AIR_MEMLOGIC_AND = 0, AIR_MEMLOGIC_OR = 1, AIR_MEMLOGIC_XOR = 2 } AirMemLogicMode;
+
+typedef enum {
+  AIR_AS_FLAT   = 0,
+  AIR_AS_FRAME  = 1,
+  AIR_AS_GLOBAL = 2,
+  AIR_AS_FS     = 3,
+  AIR_AS_GS     = 4,
+  AIR_AS_TLS    = 5
+} AirAddrSpace;
+
+typedef enum {
+  AIR_ORD_NONE    = 0,
+  AIR_ORD_RELAXED = 1,
+  AIR_ORD_ACQUIRE = 2,
+  AIR_ORD_RELEASE = 3,
+  AIR_ORD_ACQ_REL = 4,
+  AIR_ORD_SEQ_CST = 5,
+  AIR_ORD_SIGNAL  = 6
+} AirMemOrder;
+
+enum {
+  AIR_ACCESS_SIGNED      = 1u << 0,
+  AIR_ACCESS_FLOAT       = 1u << 1,
+  AIR_ACCESS_VOLATILE    = 1u << 2,
+  AIR_ACCESS_ATOMIC      = 1u << 3,
+  AIR_ACCESS_NON_FAULT   = 1u << 4,
+  AIR_ACCESS_NONTEMPORAL = 1u << 5,
+  AIR_ACCESS_PRIVATE     = 1u << 6,
+  AIR_ACCESS_INVARIANT   = 1u << 7
+};
+
+/* Interned memory access descriptor stored in AirFunction.accesses[] (1-based). */
+typedef struct {
+  uint8_t width;        /* storage width in bytes (1,2,4,8,10,16,32,64) */
+  uint8_t align;        /* power-of-two alignment in bytes (0 = default/unaligned) */
+  uint8_t addr_space;   /* AirAddrSpace */
+  uint8_t order;        /* AirMemOrder (success order for CAS) */
+  uint8_t fail_order;   /* failure order for CAS */
+  uint8_t flags;        /* AIR_ACCESS_* */
+  uint16_t reloc_kind;  /* optional AirSymbolKind */
+  uint32_t obj_id;      /* 1-based index into f->obj_facts[], or 0 */
+  uint32_t type_tag;    /* source TBAA / alias class tag */
+} AirMemAccess;
 
 typedef struct {
   AirOp op;
@@ -250,8 +347,21 @@ typedef struct {
   AirSymbolKind symbol_kind; /* zero: imm is an ordinary number */
   unsigned symbol_id;        /* symbol table index when symbol_kind != 0 */
   uint8_t vec_bytes;         /* AIR_SVEC width in bytes: 0=scalable, 16=V128, 32=V256, 64=V512 */
-  uint8_t flags;             /* AIR_FLAG_NSW | AIR_FLAG_NUW | AIR_FLAG_NSW32 */
+  uint8_t flags;             /* AIR_FLAG_* */
+  uint16_t mode;             /* checked semantic mode (uses former struct tail padding) */
+  uint16_t form;             /* semantic operand form AirFormKind + scale/ext */
+  uint16_t access_id;        /* 1-based index into AirFunction.accesses[], 0 = legacy aux */
 } AirValue;
+_Static_assert(sizeof(AirValue) == 56, "AirValue retains 56-byte size (zero growth)");
+
+/* Displacement helper for BASE_DISP / INDEXED / ADDR_INDEX forms.
+ * Low 32 bits of imm carry signed displacement bits for indexed store/load. */
+static inline int32_t air_val_disp(const AirValue *v) {
+  return (int32_t)(uint32_t)(v->imm & 0xffffffffu);
+}
+static inline void air_val_set_disp(AirValue *v, int32_t disp) {
+  v->imm = (v->imm & UINT64_C(0xffffffff00000000)) | (uint32_t)disp;
+}
 
 static inline int air_val_has_nsw32(const AirValue *v) {
   if (!v) return 0;
@@ -358,16 +468,38 @@ static inline int air_exit_has_value(AirExit exit) {
 }
 
 enum {
-  AIR_BLOCK_EXPLICIT_FALSE = 1u << 0
+  AIR_BLOCK_EXPLICIT_FALSE = 1u << 0,
+  AIR_BLOCK_HAS_PARAMS     = 1u << 1, /* param_start..start holds AIR_PHI parameters */
+  AIR_BLOCK_HAS_EDGES      = 1u << 2  /* edge_first indexes AirFunction.edge_arg_off[] */
 };
 
+/* 32-byte block header (eight u32 slots):
+ *   start/end/result/target, packed exit+flags, param_start, target_false, edge_first.
+ * Global dense IDs: zero valid, UINT32_MAX absent.
+ * Edge e supplies edge_args[edge_arg_off[e]..edge_arg_off[e+1]) to the
+ * destination parameter prefix. Block source lines live in AirFunction.block_lines[]. */
 typedef struct {
-  unsigned start, end, result, target; /* SWITCH target indexes switches. */
-  AirExit exit;
-  int line;
-  unsigned target_false; /* JNZ(no) target when flags & AIR_BLOCK_EXPLICIT_FALSE */
-  uint8_t flags;         /* AIR_BLOCK_* flags; 0 preserves legacy k+1 fallthrough */
+  uint32_t start, end, result, target; /* SWITCH target indexes switches. */
+  uint16_t exit;                       /* AirExit tag */
+  uint16_t flags;                      /* AIR_BLOCK_* flags; 0 preserves legacy k+1 fallthrough */
+  uint32_t param_start;                /* first parameter (AIR_PHI) in f->v[] when HAS_PARAMS */
+  uint32_t target_false;               /* JNZ(false) target when flags & AIR_BLOCK_EXPLICIT_FALSE */
+  uint32_t edge_first;                 /* first physical outgoing edge index when HAS_EDGES */
 } AirBlock;
+_Static_assert(sizeof(AirBlock) == 32, "AirBlock must remain 32 bytes (8 x u32)");
+
+static inline uint32_t air_block_param_start(const AirBlock *b) {
+  return (b->flags & AIR_BLOCK_HAS_PARAMS) ? b->param_start : b->start;
+}
+
+static inline uint32_t air_block_nparams(const AirBlock *b) {
+  return (b->flags & AIR_BLOCK_HAS_PARAMS) && b->start >= b->param_start
+             ? (b->start - b->param_start) : 0u;
+}
+
+static inline uint32_t air_block_edge_first(const AirBlock *b) {
+  return (b->flags & AIR_BLOCK_HAS_EDGES) ? b->edge_first : UINT32_MAX;
+}
 
 static inline unsigned air_jnz_false(const AirBlock *b, unsigned k) {
   return (b->flags & AIR_BLOCK_EXPLICIT_FALSE) ? b->target_false : k + 1u;
@@ -389,7 +521,7 @@ static inline void air_block_set_jnz_false(AirBlock *b, unsigned no) {
 
 static inline void air_block_clear_jnz_false(AirBlock *b) {
   b->target_false = 0;
-  b->flags &= (uint8_t)~AIR_BLOCK_EXPLICIT_FALSE;
+  b->flags &= (uint16_t)~AIR_BLOCK_EXPLICIT_FALSE;
 }
 
 static inline int air_block_has_backedge(const AirBlock *b, unsigned k) {
@@ -991,7 +1123,87 @@ typedef struct AirFunction {
   const void *precomputed_ssa;
   unsigned precomputed_ssa_nb;
   unsigned precomputed_ssa_nv;
+  /* Unified SSA graph tables directly on AirFunction (NULL when non-SSA):
+   * - edge_arg_off[0..nedges] partitions edge_args[0..nedge_args) by physical edge.
+   * - block_lines[0..nb) holds optional source line per block (off the 32B AirBlock).
+   * - accesses[1..naccesses] holds interned AirMemAccess descriptors.
+   * - ssa_mode != 0 marks supplied cross-block SSA (skip VGET/VSET phi placement). */
+  uint32_t *edge_arg_off;
+  uint32_t *edge_args;
+  uint32_t nedges, edge_cap;
+  uint32_t nedge_args, edge_arg_cap;
+  int *block_lines;
+  unsigned block_line_cap;
+  AirMemAccess *accesses;
+  unsigned naccesses, access_cap;
+  uint8_t ssa_mode;
 } AirFunction;
+
+static inline int air_block_line(const AirFunction *f, unsigned k) {
+  if (!f || !f->block_lines || k >= f->nb || (f->block_line_cap && k >= f->block_line_cap)) return 0;
+  return f->block_lines[k];
+}
+
+static inline int air_block_set_line(AirFunction *f, unsigned k, int line) {
+  if (!f || k >= f->nb) return 0;
+  if (!line && !f->block_lines) return 1;
+  if (k >= f->block_line_cap) {
+    unsigned ncap = f->block_line_cap ? f->block_line_cap : (f->bcap ? f->bcap : f->nb);
+    while (ncap <= k) ncap = ncap < (AIR_MAX_BLOCKS / 2u) ? ncap * 2u : AIR_MAX_BLOCKS;
+    int *p = (int *)realloc(f->block_lines, (size_t)ncap * sizeof *p);
+    if (!p) return 0;
+    if (ncap > f->block_line_cap)
+      memset(p + f->block_line_cap, 0, (size_t)(ncap - f->block_line_cap) * sizeof *p);
+    f->block_lines = p;
+    f->block_line_cap = ncap;
+  }
+  f->block_lines[k] = line;
+  return 1;
+}
+
+static inline const AirMemAccess *air_val_access(const AirFunction *f, const AirValue *v) {
+  if (!f || !v || !v->access_id || !f->accesses || v->access_id > f->naccesses) return NULL;
+  return &f->accesses[v->access_id];
+}
+
+static inline uint16_t air_intern_access(AirFunction *f, AirMemAccess desc) {
+  if (!f) return 0;
+  for (unsigned i = 1; i <= f->naccesses; i++) {
+    if (memcmp(&f->accesses[i], &desc, sizeof desc) == 0) return (uint16_t)i;
+  }
+  if (f->naccesses >= 65534u) return 0;
+  if (f->naccesses + 1u >= f->access_cap) {
+    unsigned ncap = f->access_cap ? f->access_cap * 2u : 16u;
+    if (ncap > 65535u) ncap = 65535u;
+    AirMemAccess *p = (AirMemAccess *)realloc(f->accesses, (size_t)ncap * sizeof *p);
+    if (!p) return 0;
+    if (!f->access_cap) memset(p, 0, sizeof *p);
+    f->accesses = p;
+    f->access_cap = ncap;
+  }
+  uint16_t id = (uint16_t)(++f->naccesses);
+  f->accesses[id] = desc;
+  return id;
+}
+
+static inline int air_fn_is_ssa(const AirFunction *f) {
+  return f && f->ssa_mode != 0;
+}
+
+static inline uint32_t air_edge_arg_begin(const AirFunction *f, uint32_t e) {
+  if (!f || !f->edge_arg_off || e >= f->nedges) return 0u;
+  return f->edge_arg_off[e];
+}
+
+static inline uint32_t air_edge_arg_end(const AirFunction *f, uint32_t e) {
+  if (!f || !f->edge_arg_off || e >= f->nedges) return 0u;
+  return f->edge_arg_off[e + 1u];
+}
+
+static inline uint32_t air_edge_arg_count(const AirFunction *f, uint32_t e) {
+  if (!f || !f->edge_arg_off || e >= f->nedges) return 0u;
+  return f->edge_arg_off[e + 1u] - f->edge_arg_off[e];
+}
 
 /* Typed consumers do not infer features from ISA. A zero feature record
  * still carries an explicit policy when marked. Invalid reserved bits are
@@ -1008,7 +1220,7 @@ static inline unsigned air_source_taken_hint(const AirFunction *f,unsigned k) {
   if(!h||!h->edge||h->nb!=f->nb||k>=f->nb||f->block[k].exit!=AIR_JNZ||
      f->block[k].target>=f->nb||
      h->edge[k].target!=f->block[k].target||
-     h->edge[k].line!=f->block[k].line||h->edge[k].taken>1001)return 0;
+     h->edge[k].line!=air_block_line(f,k)||h->edge[k].taken>1001)return 0;
   return h->edge[k].taken;
 }
 /* Follow empty JMP/NEXT trampolines so source branch hints survive jump
@@ -1019,7 +1231,7 @@ static inline unsigned air_source_taken_hint_threaded(const AirFunction *f,unsig
   if(!air_function_feature_enabled(f,AIR_OPT_FEATURE_SOURCE_HINTS))return 0;
   const AirSourceHints *h=f->source_hints;
   if(!h||!h->edge||h->nb!=f->nb||k>=f->nb||f->block[k].exit!=AIR_JNZ||
-     f->block[k].target>=f->nb||h->edge[k].line!=f->block[k].line||
+     f->block[k].target>=f->nb||h->edge[k].line!=air_block_line(f,k)||
      !h->edge[k].taken||h->edge[k].taken>1001)return 0;
   unsigned cur=h->edge[k].target;
   for(unsigned hop=0;hop<8&&cur<f->nb&&cur!=f->block[k].target;hop++){

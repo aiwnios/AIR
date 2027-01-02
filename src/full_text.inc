@@ -215,7 +215,7 @@ static const char *full_validate_volatile_results(Program *p) {
   for (unsigned k=0;k<f->nb;++k) {
     const AirBlock *b=&f->block[k];
     if (air_exit_has_value(b->exit) && text_is_volatile_store(f,b->result)) {
-      p->line=(unsigned)b->line;
+      p->line=(unsigned)air_block_line(f,k);
       return "volatile store has no result";
     }
     for (unsigned i=b->start;i<b->end;++i) {

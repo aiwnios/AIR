@@ -124,10 +124,11 @@ static void check_cfg(void) {
   printf("deterministic CFG admission: %u/10000\n",accepted);
 }
 static void check_source_priority(void) {
-  AirBlock b[3]={{.exit=AIR_JNZ,.target=2,.line=17},{.exit=AIR_RET},{.exit=AIR_RET}};
+  AirBlock b[3]={{.exit=AIR_JNZ,.target=2},{.exit=AIR_RET},{.exit=AIR_RET}};
+  int blines[3]={17,0,0};
   AirSourceEdge e[3]={{.target=2,.line=17,.taken=901}};
   AirSourceHints h={3,e};
-  AirFunction f={.block=b,.nb=3,.source_hints=&h};
+  AirFunction f={.block=b,.nb=3,.source_hints=&h,.block_lines=blines,.block_line_cap=3};
   AirFeatures features={0};air_features_set(&features,AIR_OPT_FEATURE_SOURCE_HINTS,1);
   air_function_set_features(&f,features);
   AirX64BucketNode n[3];unsigned rpo[3],rank[3];

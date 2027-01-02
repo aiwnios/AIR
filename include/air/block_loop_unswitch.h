@@ -259,7 +259,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     }
 
     if (k == pre && !need_split) {
-      unsigned cond_v = air_unsw_emit_cond(f, dag, b.line, nv, &pos, nvars);
+      unsigned cond_v = air_unsw_emit_cond(f, dag, air_block_line(f, k), nv, &pos, nvars);
       b.end = pos;
       air_block_set_jnz(&b, cond_v, hdr, clone_hdr);
     } else if (k == pre && need_split) {
@@ -286,8 +286,7 @@ static inline int air_unsw_apply_loop(AirFunction *f,
   if (need_split) {
     AirBlock sb = {0};
     sb.start = pos;
-    sb.line = f->block[u].line;
-    unsigned cond_v = air_unsw_emit_cond(f, dag, sb.line, nv, &pos, nvars);
+    unsigned cond_v = air_unsw_emit_cond(f, dag, air_block_line(f, u), nv, &pos, nvars);
     sb.end = pos;
     air_block_set_jnz(&sb, cond_v, hdr, clone_hdr);
     nb[split_id] = sb;
@@ -301,7 +300,6 @@ static inline int air_unsw_apply_loop(AirFunction *f,
     unsigned len = ob.end - ob.start;
     AirBlock cb = {0};
     cb.start = pos;
-    cb.line = ob.line;
     for (unsigned j = 0; j < len; ++j) {
       AirValue v = f->v[ob.start + j];
       int ar = air_mode_arity(v.op, v.aux);
@@ -659,6 +657,8 @@ static inline void air_loop_opt_copy_end(AirFunction *dst) {
 static inline int air_loop_opt_copy_begin(const AirFunction *src, AirFunction *dst) {
   if (!src || !dst) return 0;
   *dst = *src;
+  dst->block_lines = NULL;
+  dst->block_line_cap = 0;
   dst->v = NULL;
   dst->vcap = 0;
   dst->block = NULL;

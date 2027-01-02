@@ -363,41 +363,41 @@ static unsigned air_vec_emit_iv(AirFunction *w,const AirVecLoop *p,int line,unsi
 }
 #endif
 
-static void air_vec_emit_chunk(AirFunction *w, const AirVecLoop *p, const AirBlock *b) {
+static void air_vec_emit_chunk(AirFunction *w, const AirVecLoop *p, int bline) {
 #if AIR_EXPERIMENTAL_E2K_PACKED
-  unsigned iv_addr,i=air_vec_emit_iv(w,p,b->line,&iv_addr);
+  unsigned iv_addr,i=air_vec_emit_iv(w,p,bline,&iv_addr);
 #else
-  unsigned i=air_vec_emit(w,(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=p->index,.line=b->line});
+  unsigned i=air_vec_emit(w,(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=p->index,.line=bline});
 #endif
   unsigned offset=i;
   if (p->width!=1) {
-    unsigned s=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=(unsigned)__builtin_ctz(p->width),.line=b->line});
-    offset=air_vec_emit(w,(AirValue){.op=AIR_SHL,.type=AIR_U64,.a=i,.b=s,.line=b->line});
+    unsigned s=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=(unsigned)__builtin_ctz(p->width),.line=bline});
+    offset=air_vec_emit(w,(AirValue){.op=AIR_SHL,.type=AIR_U64,.a=i,.b=s,.line=bline});
   }
   unsigned a[3];
   for (unsigned j=0;j<3;j++) {
-    unsigned base=air_vec_emit(w,(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)p->off[j],.line=b->line});
-    a[j]=air_vec_emit(w,(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=base,.b=offset,.line=b->line});
+    unsigned base=air_vec_emit(w,(AirValue){.op=AIR_FRAME_ADDR,.type=AIR_U64,.imm=(uint64_t)p->off[j],.line=bline});
+    a[j]=air_vec_emit(w,(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=base,.b=offset,.line=bline});
   }
 #if AIR_EXPERIMENTAL_E2K_PACKED
   if (p->arith)
     air_vec_emit(w,(AirValue){.op=AIR_V128_ARITH_MEM,.type=AIR_U64,.a=a[0],.b=a[1],.c=a[2],
-                              .aux=(int)p->arith-1,.imm=p->packed_bytes,.line=b->line});
+                              .aux=(int)p->arith-1,.imm=p->packed_bytes,.line=bline});
   else
 #endif
-    air_vec_emit(w,(AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=a[0],.b=a[1],.c=a[2],.aux=p->op,.line=b->line});
+    air_vec_emit(w,(AirValue){.op=AIR_V128_BIN_MEM,.type=AIR_U64,.a=a[0],.b=a[1],.c=a[2],.aux=p->op,.line=bline});
 #if AIR_EXPERIMENTAL_E2K_PACKED
-  unsigned n=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=p->step,.line=b->line});
+  unsigned n=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=p->step,.line=bline});
 #else
-  unsigned n=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=16/p->width,.line=b->line});
+  unsigned n=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=16/p->width,.line=bline});
 #endif
-  unsigned next=air_vec_emit(w,(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=i,.b=n,.line=b->line});
+  unsigned next=air_vec_emit(w,(AirValue){.op=AIR_ADD,.type=AIR_U64,.a=i,.b=n,.line=bline});
 #if AIR_EXPERIMENTAL_E2K_PACKED
   if (iv_addr!=UINT_MAX)
-    air_vec_emit(w,(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=iv_addr,.b=next,.aux=8,.line=b->line});
+    air_vec_emit(w,(AirValue){.op=AIR_STORE,.type=AIR_U64,.a=iv_addr,.b=next,.aux=8,.line=bline});
   else
 #endif
-    air_vec_emit(w,(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=next,.imm=p->index,.line=b->line});
+    air_vec_emit(w,(AirValue){.op=AIR_VSET,.type=AIR_U64,.a=next,.imm=p->index,.line=bline});
 }
 
 /* f must be valid; on success w owns v/block only; w borrows all other
@@ -465,6 +465,7 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
     }
 
   *w=*f;
+  w->block_lines=NULL; w->block_line_cap=0;
 #if AIR_EXPERIMENTAL_E2K_PACKED
   if (p.arith && p.packed_bytes>16) {
     /* Cannot be supplied by the generic serialized op or by the parser.
@@ -485,31 +486,32 @@ static inline int air_vectorize_frame_copy(const AirFunction *f, AirFunction *w)
   if (!w->v || !w->block) goto fail;
   for (unsigned k=0;k<f->nb;k++) {
     const AirBlock *b=&f->block[k];
+    int bline = air_block_line(f, k);
     if (p.needs_tail && k==p.head) {
       unsigned start=w->nv;
 #if AIR_EXPERIMENTAL_E2K_PACKED
-      unsigned iv_addr,i=air_vec_emit_iv(w,&p,b->line,&iv_addr);
+      unsigned iv_addr,i=air_vec_emit_iv(w,&p,bline,&iv_addr);
 #else
-      unsigned i=air_vec_emit(w,(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=p.index,.line=b->line});
+      unsigned i=air_vec_emit(w,(AirValue){.op=AIR_VGET,.type=AIR_U64,.imm=p.index,.line=bline});
 #endif
-      AirValue fresh={.op=p.limit.op,.type=p.limit.type,.imm=p.limit.imm,.line=b->line};
+      AirValue fresh={.op=p.limit.op,.type=p.limit.type,.imm=p.limit.imm,.line=bline};
       unsigned n=air_vec_emit(w,fresh);
 #if AIR_EXPERIMENTAL_E2K_PACKED
-      unsigned mask=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=~((uint64_t)p.step-1),.line=b->line});
+      unsigned mask=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=~((uint64_t)p.step-1),.line=bline});
 #else
-      unsigned mask=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=~(UINT64_C(16)/p.width-1),.line=b->line});
+      unsigned mask=air_vec_emit(w,(AirValue){.op=AIR_IMM,.type=AIR_U64,.imm=~(UINT64_C(16)/p.width-1),.line=bline});
 #endif
-      unsigned bulk=air_vec_emit(w,(AirValue){.op=AIR_AND,.type=AIR_U64,.a=n,.b=mask,.line=b->line});
-      unsigned c=air_vec_emit(w,(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.a=i,.b=bulk,.aux=AIR_CC_UGE,.line=b->line});
-      w->block[w->nb++]=(AirBlock){.start=start, .end=w->nv, .result=c, .target=p.head+2, .exit=AIR_JNZ, .line=b->line};
+      unsigned bulk=air_vec_emit(w,(AirValue){.op=AIR_AND,.type=AIR_U64,.a=n,.b=mask,.line=bline});
+      unsigned c=air_vec_emit(w,(AirValue){.op=AIR_ICMP,.type=AIR_BOOL,.a=i,.b=bulk,.aux=AIR_CC_UGE,.line=bline});
+      w->block[w->nb++]=(AirBlock){.start=start, .end=w->nv, .result=c, .target=p.head+2, .exit=AIR_JNZ};
       start=w->nv;
-      air_vec_emit_chunk(w,&p,&f->block[p.body]);
-      w->block[w->nb++]=(AirBlock){.start=start, .end=w->nv, .result=0, .target=p.head, .exit=AIR_JMP, .line=b->line};
+      air_vec_emit_chunk(w,&p,air_block_line(f, p.body));
+      w->block[w->nb++]=(AirBlock){.start=start, .end=w->nv, .result=0, .target=p.head, .exit=AIR_JMP};
     }
     unsigned start=w->nv;
     if (!p.needs_tail && k==p.body) {
-      air_vec_emit_chunk(w,&p,b);
-      w->block[w->nb++]=(AirBlock){.start=start, .end=w->nv, .result=0, .target=p.head, .exit=AIR_JMP, .line=b->line};
+      air_vec_emit_chunk(w,&p,bline);
+      w->block[w->nb++]=(AirBlock){.start=start, .end=w->nv, .result=0, .target=p.head, .exit=AIR_JMP};
       continue; /* With exact divisibility, no guard or scalar code is needed. */
     }
     for (unsigned i=b->start;i<b->end;i++) {

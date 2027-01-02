@@ -643,6 +643,8 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
   unsigned new_nb = f->nb + added_blocks;
 
   *w = *f;
+  w->block_lines = NULL;
+  w->block_line_cap = 0;
   w->v = (AirValue *)malloc((size_t)new_nv * sizeof *w->v);
   w->block = (AirBlock *)malloc((size_t)new_nb * sizeof *w->block);
   unsigned *bmap = orig_block_map_out
@@ -727,8 +729,7 @@ static inline int air_unroll_loop_impl(const AirFunction *f, AirFunction *w,
       if (p.trampoline[j]) {
         if (bmap) bmap[w->nb] = UINT_MAX;
         w->block[w->nb++] = (AirBlock){.start = w->nv, .end = w->nv,
-                                       .exit = AIR_JMP, .target = m + 1,
-                                       .line = out.line};
+                                       .exit = AIR_JMP, .target = m + 1};
       }
     }
   }

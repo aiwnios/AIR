@@ -32,6 +32,7 @@ typedef struct {
   AirFunction f;
   AirValue v[NV];
   AirBlock b[NB];
+  int block_lines[NB];
   uint8_t abi[4];
 } Builder;
 typedef struct {
@@ -79,7 +80,10 @@ static void store(Builder *b,int off,unsigned v,int width) {
 static void block(Builder *b,AirExit exit,unsigned target,unsigned value) {
   unsigned k=b->f.nb++;
   CHECK(k<NB);
-  b->b[k]=(AirBlock){k?b->b[k-1].end:0,b->f.nv,value,target,exit,(int)k+300};
+  b->f.block_lines=b->block_lines;
+  b->block_lines[k]=(int)k+300;
+  b->b[k]=(AirBlock){.start=k?b->b[k-1].end:0,.end=b->f.nv,
+                     .result=value,.target=target,.exit=exit};
 }
 
 static void make(Builder *b,Shape shape,unsigned opt) {

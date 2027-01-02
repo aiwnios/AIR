@@ -1560,18 +1560,20 @@ static void edge_facts(int mode) {
 
   /* Stable identity tags: unreachable-block cleanup renumbers blocks and
    * compacts values. */
-  for (unsigned k=0;k<ARRAY_SIZE(b);k++) b[k].line=(int)(1000+k);
+  int blines[ARRAY_SIZE(b)];
+  for (unsigned k=0;k<ARRAY_SIZE(b);k++) blines[k]=(int)(1000+k);
   v[6].line=6006;
   AirVar vars[] = {{.type=AIR_I64}};
   uint8_t param[] = {0};
   AirFunction f = {.v=v,.nv=ARRAY_SIZE(v),.block=b,.nb=ARRAY_SIZE(b),
+                   .block_lines=blines,.block_line_cap=ARRAY_SIZE(b),
                    .vars=vars,.nvars=1,.argc=1,.param_f64=param};
   AirAllocation a = {0};
   assert(air_valid(&f) && air_optimize(&f,&a) && air_valid(&f));
   unsigned tag[6];
   for (unsigned k=0;k<6;k++) {
     tag[k]=UINT32_MAX;
-    for (unsigned j=0;j<f.nb;j++) if (b[j].line==(int)(1000+k)) tag[k]=j;
+    for (unsigned j=0;j<f.nb;j++) if (air_block_line(&f,j)==(int)(1000+k)) tag[k]=j;
   }
   unsigned cmp=UINT32_MAX;
   for (unsigned i=0;i<f.nv;i++) if (f.v[i].line==6006) cmp=i;

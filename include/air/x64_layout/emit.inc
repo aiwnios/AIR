@@ -1651,8 +1651,15 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
                   f->v[prev_cmp].a == cmp->a && f->v[prev_cmp].b == cmp->b)) {
                 int narrowed = 0;
                 eff_cc = x64_cmp_value_ex(s, f, a, L, sc->var_zext, cmp, &narrowed);
-                shared_flags = !narrowed && eff_cc == (AirCc)cmp->aux
-                    && fused_cmp == (int)v->a;
+                /* Fallthrough selection may have inverted the terminal
+                 * predicate. A full-width CMP still sets the same flags
+                 * for both predicates on the same ordered SSA operands. */
+                if (!narrowed && eff_cc == (AirCc)cmp->aux && fused_cmp >= 0) {
+                  const AirValue *term = &f->v[fused_cmp];
+                  shared_flags = term->op == AIR_ICMP && term->a == cmp->a &&
+                      term->b == cmp->b && term->mode == cmp->mode &&
+                      term->form == AIR_FORM_REG && cmp->form == AIR_FORM_REG;
+                }
               }
               cc = x64_cc_from_air(eff_cc);
             }
@@ -1686,7 +1693,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
               /* i32 CMOV and its register/spill moves preserve EFLAGS.
              * The next live operation or emitted edge move invalidates the
              * cached compare; the terminal emitter otherwise reuses it. */
-              if (shared_flags) cmp_val = (int)v->a;
+              if (shared_flags) cmp_val = fused_cmp;
             }
             x64_store_result_gpr(s, a, L, i, dst);
           }
@@ -5278,6 +5285,11 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         case AIR_X64_PAUSE :
         x64_pause(s);
         break;
+        case AIR_FENCE : {
+          unsigned ord = (unsigned)(v->mode & 0xfu);
+          if (ord == AIR_ORD_SEQ_CST) x64_mfence(s);
+          break;
+        }
         case AIR_RAW_ASM : {
           AirRawAsm *ra = &f->asms[v->aux];
           if (air_x64_elf_label(ra)) {
@@ -5520,7 +5532,7 @@ static int x64_generate_mode_impl(AirFunction *f, const AirAllocation *a,
         AirCc eff_cc = (AirCc)cv->aux;
         unsigned x86_cc = 0;
         int has_x86_cc = 0;
-        if (flags_copy < 0 && !(a->spill[b->result] == AIR_CMP_SELECT_FUSED && cmp_val == (int)b->result)) {
+        if (flags_copy < 0 && cmp_val != (int)b->result) {
           X64MemOpnd mo;
           if (fused_cmp >= 0 && a->spill[b->result]!=AIR_CMP_SELECT_FUSED &&
               x64_try_fold_mem_alu_ex(f, a, L, b, k, (unsigned)fused_cmp, fused_cmp,

@@ -3005,7 +3005,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     AirType rty=f->v[b->result].type;
     unsigned t=wt_abi(rty);
     if (rty==AIR_SVEC || (rt && rt!=t) || ((t!=W_I64)!=!!f->ret_f64)) {
-      why="inconsistent wasm return type"; line=(unsigned)b->line; goto fail;
+      why="inconsistent wasm return type"; line=(unsigned)air_block_line(f,k); goto fail;
     }
     rt=t;
   }
@@ -3146,7 +3146,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       const AirBlock *b=&f->block[k];
       if (air_exit_has_value(b->exit) &&
           f->v[b->result].op==AIR_FRAME_ADDR) {
-        why="wasm leaf frame address escapes"; line=(unsigned)b->line; goto fail;
+        why="wasm leaf frame address escapes"; line=(unsigned)air_block_line(f,k); goto fail;
       }
     }
   }
@@ -3672,7 +3672,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     switch (b->exit) {
     case AIR_RET:
       wasm_get_as_ctx(&ctx,b->result,rt);
-      if (ctx.failed) { line=(unsigned)b->line; goto fail; }
+      if (ctx.failed) { line=(unsigned)air_block_line(f,k); goto fail; }
       if (aux) into_word(&w,rt);
       if (frame_guard) set_frame_top(&w,top,cell,0);
       if (framed && (standalone_frame || w.external_frame)) { local(&w,0x20,top); if(!w.memory64) put(&w,0xa7); local(&w,0x24,0); }
@@ -3685,7 +3685,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
     case AIR_JNZ: {
       unsigned fall = wasm_fall ? wasm_fall[k] : air_jnz_false(b, k);
       unsigned cond_wt = wt(f->v[b->result].type);
-      if (!is_int_wt(cond_wt)) { line=(unsigned)b->line; goto fail; }
+      if (!is_int_wt(cond_wt)) { line=(unsigned)air_block_line(f,k); goto fail; }
       if (!dispatch || (!has_try && b->target>k && fall>k)) {
         if (b->target==fall) {
           if (fall!=k+1) local(&w,0x0c,branch_depth(regions,k,fall));
@@ -3700,7 +3700,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
             wasm_get_ctx(&ctx, b->result);
             put(&w, cond_wt==W_I32 ? 0x45 : 0x50);
           }
-          if (ctx.failed) { line=(unsigned)b->line; goto fail; }
+          if (ctx.failed) { line=(unsigned)air_block_line(f,k); goto fail; }
           local(&w,0x0d,branch_depth(regions,k,fall));
         } else {
           if (use_mask_branch) wasm_masked_condition_ctx(&ctx,mask_branch);
@@ -3710,7 +3710,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
             wasm_get_ctx(&ctx,b->result);
             put(&w,0x50); put(&w,0x45); /* i64 nonzero -> i32 */
           }
-          if (ctx.failed) { line=(unsigned)b->line; goto fail; }
+          if (ctx.failed) { line=(unsigned)air_block_line(f,k); goto fail; }
           local(&w,0x0d,branch_depth(regions,k,b->target));
           if (fall!=k+1) local(&w,0x0c,branch_depth(regions,k,fall));
         }
@@ -3729,7 +3729,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
         iconst(&w,0x41,fall); iconst(&w,0x41,b->target);
         wasm_get_ctx(&ctx,b->result); put(&w,0x50);
       }
-      if (ctx.failed) { line=(unsigned)b->line; goto fail; }
+      if (ctx.failed) { line=(unsigned)air_block_line(f,k); goto fail; }
       put(&w,0x1b);
       local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
     }
@@ -3742,7 +3742,7 @@ static int compile_wasm(int memory64, int aux, AirFunction *f, AirMachineCode *o
       }
       iconst(&w,0x41,b->exit==AIR_NEXT ? k+1 : b->target);
       local(&w,0x21,pc); local(&w,0x0c,cases-k-emitted_tries); break;
-    default: why="unsupported wasm branch"; line=(unsigned)b->line; goto fail;
+    default: why="unsupported wasm branch"; line=(unsigned)air_block_line(f,k); goto fail;
     }
     if (regions && regions[k].closes) {
       for (unsigned j=0;j<regions[k].closes;j++) put(&w,0x0b); /* loop end */

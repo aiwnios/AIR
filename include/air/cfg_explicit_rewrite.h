@@ -54,7 +54,7 @@ static inline bool air_cfg_prepare_transparent_natural_loop(const AirFunction *f
   if (!air_cfg_same_taken(f,edge) || !cfg || !head) return false;
   const AirBlock *via=&f->block[edge->via];
   unsigned dst=via->target;
-  if (via->exit!=AIR_JMP || via->start!=via->end || via->line ||
+  if (via->exit!=AIR_JMP || via->start!=via->end || air_block_line(f, edge->via) ||
       dst>=f->nb || dst==edge->src || dst==edge->via || dst==edge->otherwise)
     return false;
   if ((f->ncalls && !f->calls) || (f->ncall_args && !f->call_args) ||
@@ -94,7 +94,7 @@ static inline bool air_cfg_commit_checked_loop(AirFunction *f,const AirCfgTakenE
   if (head>=f->nb || head==edge->src || head==edge->via || head==edge->otherwise)
     return false;
   const AirBlock *via=&f->block[edge->via];
-  if (via->exit!=AIR_JMP || via->target!=head || via->start!=via->end || via->line)
+  if (via->exit!=AIR_JMP || via->target!=head || via->start!=via->end || air_block_line(f, edge->via))
     return false;
   f->block[edge->src].target=head;
   return true;

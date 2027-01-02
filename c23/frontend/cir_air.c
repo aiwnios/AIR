@@ -7,6 +7,7 @@
 #include "air/block_gvn.h"
 #include "air/block_dominated_facts.h"
 #include "air/block_loop_forward.h"
+#include "air/ssa_lower_ops.h"
 #include "air/tier.h"
 #include "air/cross_source.h"
 #include "air/block_sccp.h"
@@ -214,6 +215,26 @@ typedef struct {
 typedef struct {VAddr key;unsigned value;} VEntry;
 typedef struct {unsigned count,block;VEntry entries[12];VKey key[];} VecMem;
 typedef struct {unsigned value;CirId root,slot,stamp;uint8_t width,byte_off,init_zero;} RegwordLocal;
+enum {
+  CIR_DSSA_MAX_BLOCKS = 256,
+  CIR_DSSA_MAX_SLOTS  = 64
+};
+
+typedef struct CirDirectSsa {
+  int active;
+  unsigned nb;
+  unsigned nslots;
+  uint16_t rpo[CIR_DSSA_MAX_BLOCKS];
+  uint16_t idom[CIR_DSSA_MAX_BLOCKS];
+  uint8_t reach[CIR_DSSA_MAX_BLOCKS];
+  uint8_t phi_cnt[CIR_DSSA_MAX_BLOCKS];
+  uint8_t phi_slot[CIR_DSSA_MAX_BLOCKS][CIR_DSSA_MAX_SLOTS];
+  AirType slot_type[CIR_DSSA_MAX_SLOTS];
+  uint8_t need_entry_zero[CIR_DSSA_MAX_SLOTS];
+  uint32_t out_val[CIR_DSSA_MAX_BLOCKS][CIR_DSSA_MAX_SLOTS];
+  uint32_t cur_val[CIR_DSSA_MAX_SLOTS];
+} CirDirectSsa;
+
 typedef struct FrameAsmRef {struct FrameAsmRef *next;unsigned raw_index;const char *symbol;int64_t offset;} FrameAsmRef;
 typedef struct {
   AirFunction f; const CirFn *src; Names *symbols; Value *values;
@@ -274,6 +295,9 @@ typedef struct {
   SrcLoc *debug_locs;unsigned ndebug_locs,debug_loc_cap;
   DebugRow *debug_rows;unsigned ndebug_rows,debug_row_cap;
   AirCirArena *shared_cir;
+  struct CirDirectSsa *direct_ssa;
+  unsigned ssa_homes, ssa_forwarded;
+  bool pgo_mode;
   bool cross,retain_private_values,retain_exports;
   unsigned retained_reads,retained_exports;
   const AirCirNode *cur_shared_node;
@@ -536,6 +560,10 @@ static unsigned get(Fn *s,CirId id) {
     }
     return v->av;
   }
+  if(s->direct_ssa && s->direct_ssa->active && v->exported && !v->virtual_local) {
+    ++s->ssa_forwarded;
+    return v->av;
+  }
   /* save() assigned this immutable CIR result its own compiler slot.
      Keep one local read per consuming block, not one per operand.
      A memory load's result is a snapshot, never a reusable memory read. */
@@ -554,6 +582,7 @@ static unsigned get(Fn *s,CirId id) {
 static void save(Fn *s,CirId id,unsigned a){
   if(!id)return;
   Value *v=&s->values[id];v->av=a;
+  if(s->direct_ssa && s->direct_ssa->active)return;
   if(v->exported){
     s->f.vars[v->var].uses++;
     if(v->is_vec_val)put_vec(s,AIR_VSET,v->vec_bytes,a,0,0,v->var);
@@ -1332,6 +1361,17 @@ static unsigned lower(Fn *s,const CirInst *i) {
   if((i->op==CIR_LOAD||i->op==CIR_STORE)&&s->values[i->a].virtual_local){
     Value *v=&s->values[i->a];
     AirType type=word(s,v->type);
+    if(s->direct_ssa && s->direct_ssa->active){
+      unsigned sl=v->var;
+      if(i->op==CIR_LOAD){
+        ++s->ssa_forwarded;
+        return s->direct_ssa->cur_val[sl];
+      }
+      unsigned value=normalize(s,get(s,i->b),v->type);
+      if(s->f.v[value].type!=type)value=put(s,AIR_COPY,type,value,0,0,0);
+      s->direct_ssa->cur_val[sl]=value;
+      return 0;
+    }
     /* Only an addressless, fully private scalar selected by the existing
        planner. The stamp is a CIR block ID (starts at one); the remembered
        AIR value can be zero. Fixed-frame and block_value metadata never
@@ -2781,6 +2821,7 @@ static unsigned cir_phi_lower(Fn *s,const CirInst *i,const AirCirPhiGroup *p,
  * speculate a memory load or turn a conditional memory store into a write. */
 static CirId lower_fp_choice(Fn *s, const CirBlock *b) {
   AirFunction *f = &s->f;
+  if (s->direct_ssa && s->direct_ssa->active) return 0;
   if (!f->use_avx || !s->scoped_mem2reg || s->debug || s->llvm_module ||
       s->target != CIR_TARGET_X86_64 || b->len < 3) return 0;
   const CirInst *br = b->inst + b->len-1, *cast = br-1, *cmp = br-2;
@@ -2851,8 +2892,13 @@ static size_t lower_zero_run(Fn *s, const CirBlock *b, size_t k) {
   return end;
 }
 
+#include "cir_air_direct_ssa.inc"
+
 static void translate(Fn *s) {
   const CirFn *c=s->src;AirFunction *f=&s->f;prepare(s);
+  CirDirectSsa *direct_ssa_plan=(CirDirectSsa *)calloc(1,sizeof *direct_ssa_plan);
+  if(direct_ssa_plan && cir_direct_ssa_plan(s,direct_ssa_plan))s->direct_ssa=direct_ssa_plan;
+  else {free(direct_ssa_plan);direct_ssa_plan=NULL;s->direct_ssa=NULL;}
   cir_stage_shared_function(s);
   size_t shared_cursor=0;
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP
@@ -2903,9 +2949,12 @@ static void translate(Fn *s) {
     }
   }
 #endif
-  for(unsigned j=1;j<=c->len;j++) {
+  for(unsigned ri=0;ri<c->len;ri++) {
+    unsigned j=(s->direct_ssa&&s->direct_ssa->active)?(unsigned)s->direct_ssa->rpo[ri]+1u:ri+1u;
     unsigned bi=s->blockmap[j];AirBlock *out=&f->block[bi];const CirBlock *b=&c->blocks[j-1];s->cur=j;
-    out->start=f->nv;s->at=b->inst[0].loc;s->stored_local=0;
+    s->at=b->inst[0].loc;s->stored_local=0;
+    if(s->direct_ssa&&s->direct_ssa->active)cir_direct_ssa_begin_block(s,s->direct_ssa,bi,(int)s->at.line);
+    else out->start=f->nv;
     if(j==1) {
       if(s->memret)s->retbuf=put(s,AIR_ARG,AIR_U64,0,0,0,0);
       /* Capture physical parameter registers before reconstructing any
@@ -2959,6 +3008,7 @@ static void translate(Fn *s) {
           if(s->regword_local[id].init_zero)
             regword_write(s,&s->regword_local[id],rawimm(s,0));
       }
+      if(s->direct_ssa&&s->direct_ssa->active)cir_direct_ssa_init_entry_zeros(s,s->direct_ssa);
     }
 #if AIR_EXPERIMENTAL_SHARED_CIR_COLUMNS
     AirCirScalarColumns columns;
@@ -3009,7 +3059,7 @@ static void translate(Fn *s) {
 #endif
     s->cur_shared_node=NULL;
     shared_cursor+=b->len;
-    const CirInst *term=&b->inst[b->len-1];s->at=term->loc;out->line=(int)term->loc.line;
+    const CirInst *term=&b->inst[b->len-1];s->at=term->loc;air_block_set_line(f,bi,(int)term->loc.line);
     CirId term_value=term->a;
     const bool direct=term->op==CIR_JUMP||term->op==CIR_BRANCH;
     CirId term_yes=direct?term->yes:0,term_no=term->op==CIR_BRANCH?term->no:0;
@@ -3062,14 +3112,18 @@ static void translate(Fn *s) {
       break;
     }
     case CIR_BRANCH:{
-      bool invert=invert_for_fallthrough(s,term,j+1);
+      unsigned next_j=(s->direct_ssa&&s->direct_ssa->active)
+        ?(ri+1u<c->len?(unsigned)s->direct_ssa->rpo[ri+1u]+1u:0u):(j+1u);
+      bool invert=invert_for_fallthrough(s,term,next_j);
       bool need_trampoline=(s->target==CIR_TARGET_AIRBC)&&!invert&&term_no!=j+1;
       CirId join=lower_fp_choice(s,b);
       if(join){
         out->exit=AIR_JMP;out->target=s->blockmap[join];
-        if(need_trampoline)
+        if(need_trampoline){
           f->block[bi+1]=(AirBlock){.start=f->nv,.end=f->nv,.exit=AIR_JMP,
-            .target=s->blockmap[term_no],.line=(int)s->at.line};
+            .target=s->blockmap[term_no]};
+          air_block_set_line(f,bi+1,(int)s->at.line);
+        }
         break;
       }
       unsigned cond=get(s,term_value);CirType t=s->values[term_value].type;
@@ -3100,11 +3154,13 @@ static void translate(Fn *s) {
           s->source_hints=(AirSourceHints){f->nb,s->source_edges};f->source_hints=&s->source_hints;
           air_features_set(&f->features,AIR_OPT_FEATURE_SOURCE_HINTS,1);
         }
-        s->source_edges[bi]=(AirSourceEdge){out->target,out->line,invert?1002-source:source};
+        s->source_edges[bi]=(AirSourceEdge){out->target,air_block_line(f,bi),invert?1002-source:source};
       }
-      if(need_trampoline)
+      if(need_trampoline){
         f->block[bi+1]=(AirBlock){.start=f->nv,.end=f->nv,.exit=AIR_JMP,
-          .target=s->blockmap[term_no],.line=(int)s->at.line};
+          .target=s->blockmap[term_no]};
+        air_block_set_line(f,bi+1,(int)s->at.line);
+      }
       break;
     }
     case CIR_RETURN:
@@ -3156,11 +3212,18 @@ static void translate(Fn *s) {
     case CIR_SOURCE_UNREACHABLE:case CIR_UNREACHABLE:out->exit=AIR_TRAP;break;
     default:fe_error(term->loc,"CIR backend: unterminated block");
     }
+    if(s->direct_ssa&&s->direct_ssa->active)cir_direct_ssa_end_block(s->direct_ssa,bi);
     out->end=f->nv;
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP
     if(loop.ready)loop_pos+=(uint32_t)b->len;
 #endif
   }
+  if(s->direct_ssa&&s->direct_ssa->active){
+    if(!cir_direct_ssa_seal(s,s->direct_ssa))
+      fe_error(s->at,"CIR direct SSA sealing failed in %s",c->name);
+    s->direct_ssa=NULL;
+  }
+  free(direct_ssa_plan);
 #if AIR_EXPERIMENTAL_SHARED_CIR_LOOP
   if(loop.ready&&air_cir_loop_publish(f,&loop,&loop_bind)&&cir_air_env()->shared_loop_trace)
     fprintf(stderr,"shared-cir-loop: C23 %s stores=2 reads=%u\n",c->name,loop.nread);
@@ -3480,6 +3543,7 @@ typedef struct {
 } CirReadyIpra;
 static void cir_dispose_lowered_fn(Fn *s) {
   cir_air_free_lowered_core(&s->f);
+  free(s->f.edge_arg_off);free(s->f.edge_args);free(s->f.block_lines);free(s->f.accesses);
   free(s->pair);free(s->debug_locs);free(s->debug_rows);
   free(s->tail_source);free(s->tail_shift);free(s->tail_no_store);
   free(s->cold_blocks);free(s->source_edges);free(s->cfi);free(s->inline_local);
@@ -5041,6 +5105,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         }
       }
       s.verbose_asm=options->verbose_asm;
+      s.pgo_mode=options->pgo_gen_path!=NULL || options->pgo_use_path!=NULL;
       s.wrapv=options->wrapv;
       if(s.target==CIR_TARGET_X86_64){
         if(options->debug_input){
@@ -5245,13 +5310,13 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     AirFlow pass_flow={0};
     AirFlow *wide_flow=options&&!options->pgo_gen_path&&!options->pgo_use_path&&
         !s.src->ms_abi?&pass_flow:NULL;
-    if(!s.cross&&options&&options->dom_gvn&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
+    if(!s.f.ssa_mode&&!s.cross&&options&&options->dom_gvn&&s.f.is_aot&&s.target==CIR_TARGET_X86_64&&
        (!options->debug_input||(s.dispatch_cfg&&!s.dispatch_indirect))&&!options->async_unwind&&!s.src->noipa&&
        s.code_model!=CIR_ABSOLUTE_KERNEL) {
       unsigned reused=air_gvn_cached(&s.f,0,wide_flow);
       if(s.verbose_asm)fprintf(out,"\t# AIR dom-GVN %s: reused=%u\n",s.src->name,reused);
     }
-    if(!s.cross&&options&&options->simple_pre&&s.target==CIR_TARGET_X86_64&&s.f.is_aot&&
+    if(!s.f.ssa_mode&&!s.cross&&options&&options->simple_pre&&s.target==CIR_TARGET_X86_64&&s.f.is_aot&&
        !options->async_unwind&&!options->debug_input&&!s.src->ms_abi&&
        !s.src->noipa&&s.code_model!=CIR_ABSOLUTE_KERNEL){
       CirAirPre plan;
@@ -5285,13 +5350,14 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.indirect_ssa&&s.f.is_aot&&options&&options->shared_ssa&&
        c23_passes_safe(s.src,options,false,true))
       for(unsigned k=0;k<s.f.nb;k++)if(s.f.block[k].exit==AIR_JMPI){indirect_ssa=1;break;}
-    if(s.target==CIR_TARGET_X86_64&&options&&(options->shared_ssa||options->shared_licm)&&s.f.nvars&&
+    unsigned scalar_homes=s.f.ssa_mode?s.ssa_homes:s.f.nvars;
+    if(s.target==CIR_TARGET_X86_64&&options&&(options->shared_ssa||options->shared_licm)&&scalar_homes&&
        c23_passes_safe(s.src,options,false,true)&&
        (!s.f.nasms||indirect_ssa)){
       /* -O1 limits the shared dataflow solve to small generated leaves.
          A call or an over-budget function still gets normal local optimization. */
       if(options->shared_ssa&&(!options->leaf_ssa||
-         (!s.f.ncalls&&s.f.nb<=12&&s.f.nv<=192&&s.f.nvars<=24)))
+         (!s.f.ncalls&&s.f.nb<=12&&s.f.nv<=192&&scalar_homes<=24)))
         s.f.x64_opt_flags|=AIR_X64_OPT_VIRTUAL_SSA;
       if(options->shared_licm&&(!s.f.nswitches||(wide_flow&&air_flow_enabled()))&&!indirect_ssa) {
         if(s.promoted_locals&&s.f.ncalls&&!s.scoped_mem2reg)
@@ -5347,11 +5413,11 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.dispatch_indirect){
       indirect_sccp|=options->indirect_sccp;indirect_gvn|=options->indirect_gvn||options->dom_gvn;
     }
-    if(indirect_sccp){
+    if(!s.f.ssa_mode&&indirect_sccp){
       AirSccpStats st=s.dispatch_indirect?air_sccp_wide(&s.f,1):air_sccp_indirect(&s.f);
       if(s.verbose_asm)fprintf(out,"\t# AIR indirect SCCP %s: folds=%u branches=%u blocks=%u\n",s.src->name,st.folds,st.branches,st.blocks);
     }
-    if(indirect_gvn){
+    if(!s.f.ssa_mode&&indirect_gvn){
       unsigned reused=air_gvn_indirect_existing_slots(&s.f);
       if(s.verbose_asm)fprintf(out,"\t# AIR indirect GVN %s: reused=%u\n",s.src->name,reused);
     }
@@ -5362,7 +5428,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       if(!s.f.is_aot)s.f.x64_opt_flags|=AIR_X64_OPT_GRAPH_FAST_AOT;
       if(s.verbose_asm)s.f.x64_opt_stats=&shared_stats;
     }
-    if(s.target==CIR_TARGET_X86_64&&options&&options->frame_slp){
+    if(!s.f.ssa_mode&&s.target==CIR_TARGET_X86_64&&options&&options->frame_slp){
       /* The typed C producer must certify plain private-frame accesses.
        * Require ordinary frame semantics and decline observable effects;
        * the shared pass independently proves addresses, ranges and uses. */
@@ -5393,7 +5459,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       }
 #endif
     }
-    if(options&&options->vplan_early_canonicalize&&s.f.loop_vectorize&&
+    if(!s.f.ssa_mode&&options&&options->vplan_early_canonicalize&&s.f.loop_vectorize&&
        s.target!=CIR_TARGET_WASM32&&s.target!=CIR_TARGET_WASM64){
       AirVpEarlyStats es=air_vp_early_canonicalize_policy(&s.f,s.src->early_source_assumes!=0);
       if((es.constants||es.branches||es.blocks_removed)&&!air_valid(&s.f))fe_error(s.at,"pre-VPlan canonicalization produced invalid AIR");
@@ -5593,11 +5659,14 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
       AirLoopForward lfplan; AirFunction trial;
       AirDominatedFacts facts;
       unsigned fields=0,reads=0,threads=0;
-      /* An explicit dominated-facts request has priority over loop defaults. */
-      bool dominated=dominated_facts&&air_df_analyze(&s.f,&facts);
-      bool forward=!dominated&&loop_forward&&air_loop_forward_plan(&s.f,&lfplan);
-      if((forward||dominated)&&
-         air_function_clone(&s.f,&trial)){
+      /* These two matchers still use slot identities. Analyze an isolated
+       * copy and keep the original SSA graph for every declined trial. */
+      bool direct=s.f.ssa_mode;
+      bool cloned=direct&&air_function_clone(&s.f,&trial);
+      const AirFunction *input=direct?(cloned&&air_ssa_expand_edges(&trial)?&trial:NULL):&s.f;
+      bool dominated=input&&dominated_facts&&air_df_analyze(input,&facts);
+      bool forward=input&&!dominated&&loop_forward&&air_loop_forward_plan(input,&lfplan);
+      if((forward||dominated)&&(cloned||air_function_clone(&s.f,&trial))){
         trial.x64_opt_flags=s.f.x64_opt_flags;
         trial.x64_icache_entry_align=s.f.x64_icache_entry_align;
         air_function_restore_trial_features(&trial,&s.f);
@@ -5630,7 +5699,7 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
         }
         if(!compiled&&trial.x64_opt_stats)*trial.x64_opt_stats=saved;
         air_function_free(&trial);
-      }
+      }else if(cloned)air_function_free(&trial);
     }
     uint32_t ready_reject=ready_enabled?cir_ready_function_rejections(
       ready_enabled,compiled,&s.f,s.src,s.placement!=NULL,regleaf.inst!=NULL,
@@ -5689,7 +5758,8 @@ static void emit_verified_air(FILE *out,const CirModule *m,const CirOptions *opt
     if(s.f.x64_opt_stats){
       if(s.f.x64_opt_flags&AIR_X64_OPT_VIRTUAL_SSA)
         fprintf(out,"\t# AIR SSA %s: slots=%u folds=%u dead=%u\n",
-                s.src->name,shared_stats.ssa_slots,shared_stats.ssa_folds,shared_stats.ssa_dead);
+                s.src->name,shared_stats.ssa_slots+s.ssa_homes,
+                shared_stats.ssa_folds+s.ssa_forwarded,shared_stats.ssa_dead);
       if((s.f.x64_opt_flags&(AIR_X64_OPT_VIRTUAL_LICM|AIR_X64_OPT_PRIVATE_SCALE_LICM))||
          shared_stats.licm_hoists)
         fprintf(out,"\t# AIR LICM %s: hoists=%u\n",s.src->name,shared_stats.licm_hoists);

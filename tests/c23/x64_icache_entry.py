@@ -7,11 +7,12 @@ host=os.environ.get('HOST_CC','cc')
 src=r'''
 /* Fuel bounds every edge, including the two self loops. The physical header
    following an unconditional jump exercises real alignment padding. The
-   longer immediate keeps this positive-padding fixture valid with or without
-   the experimental demanded-bit pass; 7 made 8/16-byte policies identical. */
+   mix of short and long immediates places a hot header just before a
+   16-byte boundary under both direct SSA and slot lowering. */
 unsigned walk(unsigned n, const unsigned *p, unsigned x) {
 L0: if (!n--) return x;
-    x ^= x >> 14; x += 128; x ^= 256; x += 1024; x ^= 129; x += 257; x ^= 130; x += 258; x ^= 131; if (x & 4) goto L1; goto L3;
+    x ^= x >> 14; x += 128; x ^= 256; x += 1024; x ^= 129; x += 257; x ^= 130; x += 258; x ^= 131;
+    x ^= 27; x += 169; x ^= 27; x += 169; if (x & 4) goto L1; goto L3;
 L1: if (!n--) return x + 1;
     x ^= x >> 12; if (x & 32) goto L1; goto L2;
 L2: if (!n--) return x + 2;

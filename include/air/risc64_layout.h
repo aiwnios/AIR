@@ -3851,6 +3851,14 @@ static int risc_value(RiscLayout *l, unsigned id, const char **reason) {
     break;
   }
   case AIR_ATOMIC_CAS: risc_cas(l,(unsigned)v->aux); break;
+  case AIR_FENCE: {
+    unsigned ord = (unsigned)(v->mode & 0xfu);
+    if (ord != AIR_ORD_RELAXED) {
+      if (!s->rv) risc_word(s, 0xd5033bbf); /* dmb ish */
+      else risc_word(s, 0x0330000f);        /* fence rw,rw */
+    }
+    break;
+  }
   case AIR_BITOP:
     risc_bitop(l, ((unsigned)v->aux >> 1) & 3, v->aux & 1);
     break;

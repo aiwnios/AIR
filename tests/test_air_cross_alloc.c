@@ -1049,13 +1049,14 @@ static void residency_debug_cfi_pgo_parity(void) {
   /* B5 (exit): return var1 */
   v_all[36] = (AirValue){.op = AIR_VGET, .type = AIR_U64, .imm = 1, .line = 20, .debug_location = 11};
   const AirBlock b0[6] = {
-    {.start = 0, .end = 6, .exit = AIR_NEXT, .line = 10},
-    {.start = 6, .end = 9, .exit = AIR_JNZ, .result = 8, .target = 5, .line = 12},
-    {.start = 9, .end = 12, .exit = AIR_JNZ, .result = 11, .target = 4, .line = 13},
-    {.start = 12, .end = 23, .exit = AIR_JMP, .target = 1, .line = 14},
-    {.start = 23, .end = 36, .exit = AIR_JMP, .target = 1, .line = 17},
-    {.start = 36, .end = 37, .exit = AIR_RET, .result = 36, .line = 20},
+    {.start = 0, .end = 6, .exit = AIR_NEXT},
+    {.start = 6, .end = 9, .exit = AIR_JNZ, .result = 8, .target = 5},
+    {.start = 9, .end = 12, .exit = AIR_JNZ, .result = 11, .target = 4},
+    {.start = 12, .end = 23, .exit = AIR_JMP, .target = 1},
+    {.start = 23, .end = 36, .exit = AIR_JMP, .target = 1},
+    {.start = 36, .end = 37, .exit = AIR_RET, .result = 36},
   };
+  int blines0[6] = {10, 12, 13, 14, 17, 20};
   const uint32_t counts[6] = {10, 210, 200, 100, 100, 10};
   const uint16_t probs[6] = {32768, 3120, 32768, 32768, 32768, 32768};
   AirCrossSource srcs[3] = {
@@ -1077,6 +1078,7 @@ static void residency_debug_cfi_pgo_parity(void) {
     };
     AirFunction f = {
       .v = vw, .nv = 37, .vcap = 37, .block = bw, .nb = 6, .bcap = 6,
+      .block_lines = blines0, .block_line_cap = 6,
       .vars = varsw, .nvars = 3, .argc = 2, .param_f64 = pf64, .frame_size = 16, .is_aot = 1,
     };
     if (mode == 1) { f.x64_debug = test_dbg_cb; f.x64_debug_context = &dbg_only; }

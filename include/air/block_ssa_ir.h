@@ -177,6 +177,9 @@ static inline void air_ssa_destroy_free(AirFunction *f) {
   free(f->call_effects);
   free(f->switches);
   free(f->switch_cases);
+  free(f->block_lines);
+  free(f->edge_arg_off);
+  free(f->edge_args);
   f->v = NULL;
   f->block = NULL;
   f->vars = NULL;
@@ -1021,7 +1024,7 @@ static inline int air_ssa_build_prepare_flags(const AirFunction *f,
     sb->result = air_exit_has_value(fb->exit) ? (fb->result + 1u) : 0;
     sb->target = fb->target;
     sb->target_false = (fb->exit == AIR_JNZ) ? air_jnz_false(fb, b) : 0;
-    sb->line = fb->line;
+    sb->line = air_block_line(f, b);
     if (!g->reachable[b] || fb->start == fb->end) continue;
     /* Range ownership was checked by air_flow_build. Original IDs are
      * contiguous here, and all slots are fresh from calloc: set the links
@@ -2196,6 +2199,10 @@ static inline int air_ssa_destroy_mapped(AirSsa *ssa, AirFunction *out,
   out->block_counts = NULL;
   out->branch_prob = NULL;
   out->source_hints = NULL;
+  out->block_lines = NULL; out->block_line_cap = 0;
+  out->edge_arg_off = NULL; out->edge_args = NULL;
+  out->nedges = out->edge_cap = out->nedge_args = out->edge_arg_cap = 0;
+  out->ssa_mode = 0;
 
   if (!freshly_pruned && !air_ssa_prune_dead(ssa)) return 0;
 
@@ -2411,7 +2418,7 @@ static inline int air_ssa_destroy_mapped(AirSsa *ssa, AirFunction *out,
     const AirSsaBlock *sb = &ssa->blocks[b];
     AirBlock *ob = &out->block[out_b];
     ob->start = out->nv;
-    ob->line = sb->line;
+    air_block_set_line(out, out_b, sb->line);
 
     for (AirValueId id = sb->first_inst; id; id = ssa->vals[id].next) {
       const AirSsaVal *sv = &ssa->vals[id];
@@ -2542,8 +2549,9 @@ static inline int air_ssa_destroy_mapped(AirSsa *ssa, AirFunction *out,
     AirBlockId pred = split_pred[s_i], succ = split_succ[s_i];
     AirBlock *eb = &out->block[out_b];
     eb->start = out->nv;
-    eb->line = ssa->blocks[pred].line;
-    air_ssa_emit_phi_edge(&d, pred, succ, epoch, 0, eb->line);
+    int eline = ssa->blocks[pred].line;
+    air_block_set_line(out, out_b, eline);
+    air_ssa_emit_phi_edge(&d, pred, succ, epoch, 0, eline);
     eb->end = out->nv;
     eb->exit = AIR_JMP;
     eb->target = block_map[succ];

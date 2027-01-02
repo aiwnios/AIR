@@ -116,11 +116,12 @@ static inline int air_flow_refresh_values(AirFlow *g,const AirFunction *f,unsign
   unsigned end = 0;
   for (unsigned k=0;k<f->nb;++k) {
     const AirBlock *b = f->block+k;
+    unsigned ps = air_block_param_start(b);
     unsigned n;
-    if (b->start!=end||b->end<b->start||b->end>f->nv||
+    if (ps!=end||b->start<ps||b->end<b->start||b->end>f->nv||
        !air_flow_edge_count(f,k,nt,0,&n)||n!=g->off[k+1]-g->off[k])return 0;
     for (unsigned j=0;j<n;++j)if (air_flow_edge_at(f,k,j,targets,0)!=g->to[g->off[k]+j])return 0;
-    for (unsigned i=b->start;i<b->end;++i)g->block[i] = k;
+    for (unsigned i=ps;i<b->end;++i)g->block[i] = k;
     end = b->end;
   }
   return end == f->nv;
@@ -153,7 +154,8 @@ static inline int air_flow_build_mode(const AirFunction *f, AirFlow *w, const un
   unsigned end = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     const AirBlock *b = &f->block[k];
-    if (b->start != end || b->end < b->start || b->end > f->nv)
+    unsigned ps = air_block_param_start(b);
+    if (ps != end || b->start < ps || b->end < b->start || b->end > f->nv)
     return 0;
     end = b->end;
     unsigned add;
@@ -162,7 +164,7 @@ static inline int air_flow_build_mode(const AirFunction *f, AirFlow *w, const un
     return 0;
     w->off[k] = edges;
     edges += add;
-    for (unsigned i = b->start; i < b->end; i++)
+    for (unsigned i = ps; i < b->end; i++)
     w->block[i] = k;
   }
   if (end != f->nv)

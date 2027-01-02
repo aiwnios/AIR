@@ -108,7 +108,7 @@ static inline bool air_cfg_prove_same_slot_latch(const AirFunction *f,unsigned s
   if (src->exit!=AIR_JNZ || src->target==source || src->target==air_jnz_false(src,source)) return false;
   unsigned via=src->target;
   const AirBlock *mid=&f->block[via];
-  if (mid->exit!=AIR_JMP || mid->line || mid->end-mid->start!=2) return false;
+  if (mid->exit!=AIR_JMP || air_block_line(f, via) || mid->end-mid->start!=2) return false;
   unsigned head=mid->target;
   if (head==source || head==via || head==source+1) return false;
   const AirValue *lit=&f->v[mid->start], *reset=lit+1;

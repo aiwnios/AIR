@@ -29,7 +29,7 @@ static int jam_increment(const AirFunction *f, unsigned id, unsigned slot,
 /* The inner latch writes only j. The outer latch writes only k and
  * the row pointer. The two counter slots and the pointer are distinct. */
 static int jam_count(const AirFunction *f, AirUnrollPlan *p, unsigned pointer,
-                     unsigned *delta, unsigned *stride) {
+                     unsigned *delta, unsigned *stride, unsigned inner_iv) {
   if (!air_unroll_header(f, p, 1) || p->memory ||
       (p->cc != AIR_CC_SLT && p->cc != AIR_CC_ULT) ||
       !air_unroll_initial(f, p) || p->start > UINT16_MAX) return 0;
@@ -43,6 +43,14 @@ static int jam_count(const AirFunction *f, AirUnrollPlan *p, unsigned pointer,
         if (iv++ || !jam_increment(f, v->a, p->slot, 1, delta)) return 0;
       } else if (stride && v->imm == pointer) {
         if (ptr++ || !jam_increment(f, v->a, pointer, 0, stride)) return 0;
+      } else if (stride && v->imm != inner_iv && f->v[v->a].op == AIR_VGET &&
+                 f->v[v->a].imm == inner_iv) {
+        /* The inner counter is reset to a constant on every row. Its
+         * final value is identical for both rows. A separate exit home
+         * can receive it once provided no loop operation reads that home. */
+        for (unsigned j = 0; j < f->nv; j++)
+          if (f->v[j].op == AIR_VGET && f->v[j].imm == v->imm &&
+              (j < f->block[p->exit].start || j >= f->block[p->exit].end)) return 0;
       } else return 0;
     } else if (!air_unroll_header_pure(v->op)) return 0;
   }
@@ -164,9 +172,9 @@ static int jam_plan(const AirFunction *f, AirJamPlan *plan) {
     unsigned pre = air_cfg_take(&outside);
     if (b[pre].exit != AIR_JMP || b[pre].target != h) continue;
     AirUnrollPlan inner = {.header=j, .preheader=init, .latch=latch};
-    AirUnrollPlan outer = {.header=h, .preheader=pre, .latch=outer_latch};
+    AirUnrollPlan outer = {.header=h, .preheader=pre, .latch=outer_latch, .exit=h_exit};
     unsigned step;
-    if (!jam_count(f, &inner, UINT_MAX, &step, NULL)) continue;
+    if (!jam_count(f, &inner, UINT_MAX, &step, NULL, UINT_MAX)) continue;
     unsigned i = b[init].start;
     for (; i < b[init].end; i++) {
       const AirValue *v = &f->v[i];
@@ -179,7 +187,7 @@ static int jam_plan(const AirFunction *f, AirJamPlan *plan) {
     if (base->op != AIR_VGET || air_int_width(base->type) != 64) continue;
     unsigned pointer = (unsigned)base->imm;
     if (air_int_width(f->vars[pointer].type) != 64 ||
-        !jam_count(f, &outer, pointer, &plan->row_delta, &plan->pointer_delta) ||
+        !jam_count(f, &outer, pointer, &plan->row_delta, &plan->pointer_delta, inner.slot) ||
         outer.slot == inner.slot || pointer == inner.slot || pointer == outer.slot ||
         (outer.trip & 1)) continue;
     plan->body = body;

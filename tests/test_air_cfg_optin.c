@@ -57,16 +57,16 @@ static AirTextProgram *fixture(void) {
   AirFunction *f=air_text_function(p);
   assert(f->nb==NB && air_valid(f));
   /* Make the intentional metadata contract of the fixture explicit. */
-  f->block[VIA].line=0;
-  f->block[HOT].line=621;
-  f->block[EXIT].line=622;
+  air_block_set_line(f,VIA,0);
+  air_block_set_line(f,HOT,621);
+  air_block_set_line(f,EXIT,622);
   f->v[f->block[HOT].result].debug_location=123;
   return p;
 }
 
 static bool same_block(const AirBlock *a,const AirBlock *b) {
   return a->start==b->start && a->end==b->end && a->result==b->result &&
-         a->target==b->target && a->exit==b->exit && a->line==b->line;
+         a->target==b->target && a->exit==b->exit;
 }
 
 static void check_positive(void) {
@@ -113,7 +113,7 @@ static void check_rejected(void) {
     case 0: f->block[VIA].target=1; break; /* Backward layout leads to a return. */
     case 1: f->block[0].target=VIA; break; /* Extra pred bypasses header dominance. */
     case 2: attach_effect(f); break; /* Nonempty slot state transfer. */
-    case 3: f->block[VIA].line=337; break;
+    case 3: air_block_set_line(f,VIA,337); break;
     case 4: f->block_counts=counts; break;
     case 5: f->branch_prob=probabilities; break;
     case 6: f->x64_debug=debug; break;

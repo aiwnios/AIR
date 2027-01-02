@@ -78,7 +78,9 @@ static unsigned add_value(Program *p, AirValue v) {
 
 static int start_block(Program *p, RegisterText *a) {
   if (!room_block(p)) return 0;
-  p->f.block[p->f.nb++] = (AirBlock){.start=p->f.nv,.line=(int)p->line};
+  unsigned bk = p->f.nb++;
+  p->f.block[bk] = (AirBlock){.start=p->f.nv};
+  air_block_set_line(&p->f, bk, (int)p->line);
   p->sealed = 0;
   a->dirty = 0;
   for (unsigned i=0;i<MAX_SLOTS;i++) a->current[i] = NO_VALUE;
@@ -454,7 +456,7 @@ static const char *register_statement(Program *p, RegisterText *a, int n, char *
       if (pred == NO_VALUE) return "too many values";
     }
     a->label_ref[p->f.nb-1]=(unsigned short)(target+1);
-    p->f.block[p->f.nb-1].line=(int)p->line;
+    air_block_set_line(&p->f, p->f.nb-1, (int)p->line);
     return seal_block(p,a,conditional ? AIR_JNZ : AIR_JMP,pred,target)
       ? NULL : "too many values";
   }
@@ -595,7 +597,7 @@ static const char *finish_register_text(Program *p, const RegisterText *a) {
     if (!a->label_ref[i]) continue;
     unsigned target = a->label[a->label_ref[i]-1].block;
     if (target == NO_VALUE) {
-      p->line = (unsigned)b->line;
+      p->line = (unsigned)air_block_line(&p->f, i);
       return "branch to undefined label";
     }
     b->target = target;

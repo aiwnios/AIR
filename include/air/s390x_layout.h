@@ -2596,6 +2596,13 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
   case AIR_MEMORY:
     switch (air_memory_kind(v->op, v->aux)) {
     case AIR_MEM_COPY_SNAPSHOT: return s390x_copy_small(l, (unsigned)v->imm);
+    case AIR_MEM_COPY_FORWARD: {
+      /* Native IBM Z forward copy (MVC propagates byte 0 on 1-byte overlap). */
+      unsigned sz = (unsigned)v->imm;
+      if (!sz || sz > 256u) return 0;
+      s390x_mvc(s, sz, x, 0u, y, 0u);
+      return !s->failed;
+    }
     case AIR_MEM_FILL_BYTE: {
     unsigned sz = (unsigned)v->imm;
     uint8_t byte = (uint8_t)((unsigned)v->aux & 0xffu);
@@ -2619,9 +2626,34 @@ static int s390x_value(S390xLayout *l, unsigned id, const char **reason) {
     s390x_setcc_tf(s, x, 6u, l->f->target_features);
     break;
   }
+    case AIR_MEM_COMPARE_LEX: {
+      /* Native IBM Z lexicographic byte comparison via CLC:
+       * CC 0 -> 0, CC 1 (lhs < rhs) -> -1, CC 2 (lhs > rhs) -> +1. */
+      unsigned sz = (unsigned)v->imm;
+      if (!sz || sz > 256u) return 0;
+      s390x_clc(s, sz, x, 0u, y, 0u);
+      s390x_ri(s, 0xa7u, x, 0x9u, 0);   /* lghi x, 0 */
+      s390x_brc(s, 8u, 8);              /* je done (+16B: 4+4+4+4) */
+      s390x_ri(s, 0xa7u, x, 0x9u, -1);  /* lghi x, -1 */
+      s390x_brc(s, 4u, 4);              /* jl done (+8B) */
+      s390x_ri(s, 0xa7u, x, 0x9u, 1);   /* lghi x, 1 */
+      break;
+    }
     default: return 0;
     }
     break;
+  case AIR_MEMLOGIC: {
+    /* Native IBM Z storage-to-storage NC (AND) / OC (OR) / XC (XOR). */
+    unsigned sz = (unsigned)v->imm;
+    if (!sz || sz > 256u) return 0;
+    if (v->mode == AIR_MEMLOGIC_AND) s390x_nc(s, sz, x, 0u, y, 0u);
+    else if (v->mode == AIR_MEMLOGIC_OR) s390x_oc(s, sz, x, 0u, y, 0u);
+    else s390x_xc(s, sz, x, 0u, y, 0u);
+    return !s->failed;
+  }
+  case AIR_FENCE:
+    if ((v->mode & 0xfu) != AIR_ORD_SIGNAL) s390x_bcr14(s);
+    return !s->failed;
   case AIR_STRLEN: {
     /* Hardware strlen:
      * - z13+ VX: page-safe 16B SIMD loop (VLBB+LCBB+VFEEZBS+VLGVB).

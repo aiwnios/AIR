@@ -76,7 +76,7 @@ static AirTextProgram *fixture(void) {
   assert(p);
   AirFunction *f=air_text_function(p);
   assert(f->nb==NB && f->nv==NV && air_valid(f));
-  f->block[VIA].line=f->v[VIA_LIT].line=f->v[VIA_SET].line=0;
+  air_block_set_line(f,VIA,0); f->v[VIA_LIT].line=f->v[VIA_SET].line=0;
   return p;
 }
 
@@ -158,7 +158,7 @@ static void check_positive(void) {
   for (unsigned k=0;k<NB;k++) {
     const AirBlock *x=&a->block[k], *y=&b->block[k];
     assert(x->start==y->start && x->end==y->end && x->result==y->result &&
-           x->exit==y->exit && x->line==y->line && y->target==(k==HOT?HEAD:x->target));
+           x->exit==y->exit && air_block_line(a,k)==air_block_line(b,k) && y->target==(k==HOT?HEAD:x->target));
   }
   for (uint64_t n=0;n<1024;n++) {
     uint64_t orig=UINT64_MAX,got=UINT64_MAX;
@@ -235,7 +235,7 @@ static void check_refusals(void) {
     case 5: f->v[HEAD_READ].op=AIR_IMM; break; /* header has no live-in read */
     case 6: f->v[VIA_SET].imm=1; break; /* same bits, different slot */
     case 7: f->v[VIA_SET].line=42; break;
-    case 8: f->block[VIA].line=42; break;
+    case 8: air_block_set_line(f,VIA,42); break;
     case 9: f->v[VIA_SET].debug_location=42; break;
     case 10: f->x64_debug=debug; break;
     case 11: f->block[HOT].result=7; break; /* new local condition */

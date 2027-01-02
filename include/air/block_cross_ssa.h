@@ -914,8 +914,112 @@ static inline int air_cross_refresh_flow(const AirFunction *f,AirFlow *g,unsigne
   return air_cross_refresh_flow_mode(f,g,cap,0);
 }
 
+/* Import a supplied direct-SSA AirFunction (f->ssa_mode != 0) straight into
+ * AirCross in O(nv + nedge_args) — SKIPPING VGET/VSET scanning, dominance-
+ * frontier construction, phi placement, and renaming completely! */
+static inline int air_cross_import_ssa(AirCross *x, const AirFunction *f,
+                                       AirCrossRequest *r, int simd) {
+  if (!x || !f || !r || !f->ssa_mode || !f->nb || f->nv > AIR_MAX_VALUES)
+    return 0;
+  if (!x->graph.idom && !air_cross_prepare_flow_mode(f, &x->graph, simd, r->native_scalar_residency || simd))
+    return 0;
+  AirFlow *g = &x->graph;
+  unsigned n = g->n, e = g->off[n];
+  if (n != f->nb || g->roff[n] != e) return 0;
+  x->f = f;
+  x->request = r;
+  x->budget = 32u * (f->nv + n + e + 16u);
+  x->head = calloc(n + e + (f->nvars ? f->nvars : 1u), sizeof *x->head);
+  if (!x->head) return 0;
+  x->edge = x->head + n;
+  x->eligible = x->edge + e;
+
+  /* Map reverse CSR indices to forward physical edge indices. */
+  memcpy(g->tail, g->roff, n * sizeof *g->tail);
+  for (unsigned b = 0; b < n; b++) {
+    for (unsigned j = g->off[b]; j < g->off[b + 1]; j++) {
+      unsigned t = g->to[j], k = g->tail[t]++;
+      if (k >= g->roff[t + 1] || g->from[k] != b) return 0;
+      x->edge[k] = j;
+    }
+  }
+
+  /* Populate AirCrossValue[1..f->nv] directly from f->v[0..f->nv-1]. */
+  x->vcap = f->nv + 1u;
+  x->value = calloc(x->vcap, sizeof *x->value);
+  x->live = calloc(x->vcap, 1);
+  if (!x->value || !x->live) return 0;
+  x->max_id = f->nv;
+  for (unsigned i = 0; i < f->nv; i++) {
+    const AirValue *v = &f->v[i];
+    unsigned id = i + 1u;
+    x->value[id] = (AirCrossValue){
+      .type = v->type, .root = id, .name = id,
+      .block = g->block[i], .home = 0, .phi = 0,
+      .bytes = (uint8_t)air_val_vec_bytes(v)
+    };
+    if (v->op != AIR_NOP) x->live[id] = AIR_CROSS_LIVE | AIR_CROSS_USE;
+  }
+
+  /* Populate AirCrossPhi and AirCrossInput directly from block AIR_PHIs & f->edge_args[]. */
+  unsigned total_phis = 0, total_inputs = 0;
+  for (unsigned b = 0; b < f->nb; b++) {
+    if (!g->reachable[b]) continue;
+    unsigned np = air_block_nparams(&f->block[b]);
+    unsigned rdeg = g->roff[b + 1] - g->roff[b];
+    total_phis += np;
+    total_inputs += np * rdeg;
+  }
+  if (total_phis) {
+    x->pcap = total_phis + 2u;
+    x->phi = calloc(x->pcap, sizeof *x->phi);
+    x->icap = total_inputs ? total_inputs : 1u;
+    x->input = calloc(x->icap, sizeof *x->input);
+    if (!x->phi || !x->input) return 0;
+    for (unsigned b = 0; b < f->nb; b++) {
+      if (!g->reachable[b]) continue;
+      const AirBlock *bk = &f->block[b];
+      unsigned ps = air_block_param_start(bk);
+      unsigned np = air_block_nparams(bk);
+      if (!np) continue;
+      unsigned rdeg = g->roff[b + 1] - g->roff[b];
+      for (unsigned col = 0; col < np; col++) {
+        unsigned pid = ps + col;
+        if (f->v[pid].op != AIR_PHI) continue;
+        unsigned p = ++x->np;
+        unsigned first_in = x->ni;
+        x->phi[p] = (AirCrossPhi){
+          .block = b, .slot = 0, .id = pid + 1u,
+          .first = first_in, .count = rdeg, .next = x->head[b]
+        };
+        x->value[pid + 1u].phi = x->head[b] = p;
+        for (unsigned j = g->roff[b]; j < g->roff[b + 1]; j++) {
+          unsigned pred = g->from[j];
+          unsigned fwd_e = x->edge[j];
+          unsigned local_ord = fwd_e - g->off[pred];
+          unsigned ef = air_block_edge_first(&f->block[pred]);
+          unsigned arg_val = 0;
+          if (ef != UINT32_MAX && f->edge_arg_off && f->edge_args) {
+            unsigned pe = ef + local_ord;
+            unsigned a0 = f->edge_arg_off[pe];
+            unsigned av = f->edge_args[a0 + col];
+            if (av < f->nv) arg_val = av + 1u;
+          }
+          if (!arg_val) return 0;
+          x->input[x->ni++] = (AirCrossInput){.pred = pred, .edge = fwd_e, .value = arg_val};
+        }
+      }
+    }
+  }
+  r->phis = x->np;
+  r->inputs = x->ni;
+  r->placement_steps = 0; /* zero IDF work: supplied SSA! */
+  return 1;
+}
+
 static inline int air_cross_build_slots_flags(AirCross *x, const AirFunction *f, AirCrossRequest *r,
                                         int simd, int private_slots,AirCsrRequestFlags csr_flags) {
+  if (f && f->ssa_mode) return air_cross_import_ssa(x, f, r, simd);
   if (!f || !r || (r->count && !r->source) || f->nv > AIR_MAX_VALUES ||
       f->nvars > AIR_MAX_VALUES || (f->nv && !f->v) || (f->nvars && !f->vars)) return 0;
   if (!simd && !r->native_scalar_residency) {
@@ -1108,6 +1212,7 @@ static inline void air_cross_dispose(AirCrossLower *l) {
   free(o->call_args);
   free(o->switches);
   free(o->switch_cases);
+  free(o->block_lines);
   free(l->borders);
   free(l->live_out);
   free(l->loan_members);
@@ -1188,6 +1293,9 @@ static inline unsigned air_cross_block_read(AirCrossLower *l, unsigned id, unsig
   AirCrossValue *d = l->x->value + id;
   if (air_cross_has_split(l, id))
     return air_cross_read_at(l, id, b);
+  if (!d->home && l->x->f->ssa_mode && id && id <= l->x->f->nv &&
+      l->x->f->v[id - 1].op == AIR_FRAME_ADDR)
+    return air_cross_emit(l, l->x->f->v[id - 1]);
   if (!l->snapshots || d->bytes || !d->home ||
       (d->type != AIR_U64 && d->type != AIR_I64 &&
        d->type != AIR_U32 && d->type != AIR_I32 && d->type != AIR_BOOL &&
@@ -1374,7 +1482,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   const AirFunction *f = x->f;
   AirFlow *g = &x->graph;
   unsigned m = f->nv, n = g->n, edges = g->off[n], nb = n, ns = 0, nc = 0;
-  unsigned bound = 2 * m + 4 * x->ni + 4 * x->nhoisted + (l->loan_id ? 2 : 0);
+  unsigned bound = (f->ssa_mode ? 4 * m + f->ncall_args + 16 : 2 * m) + 4 * x->ni + 4 * x->nhoisted + (l->loan_id ? 2 : 0);
   /* Many aliases vanish. Only actual emitted size is an AIR limit. */
   if (bound > AIR_MAX_VALUES)
     bound = AIR_MAX_VALUES;
@@ -1533,6 +1641,17 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
   o->switch_cases = calloc(nc, sizeof *o->switch_cases);
   o->calls = malloc(f->ncalls * sizeof *o->calls);
   o->call_args = malloc(f->ncall_args * sizeof *o->call_args);
+  o->ssa_mode = 0;
+  o->edge_arg_off = NULL; o->edge_args = NULL; o->nedges = o->edge_cap = 0; o->nedge_args = o->edge_arg_cap = 0;
+  o->block_lines = NULL; o->block_line_cap = 0;
+  if (f->block_lines && nb) {
+    o->block_lines = (int *)calloc(nb, sizeof(int));
+    if (!o->block_lines) return 0;
+    o->block_line_cap = nb;
+    for (unsigned b = 0; b < n; b++)
+      o->block_lines[block[b]] = air_block_line(f, b);
+  }
+  o->accesses = NULL; o->naccesses = o->access_cap = 0;
   if (!o->v || !o->block || !o->vars || (ns && !o->switches) || (nc && !o->switch_cases) ||
       (f->ncalls && !o->calls) || (f->ncall_args && !o->call_args))
     return 0;
@@ -1565,13 +1684,57 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
           !air_cross_literal(x, id))
         air_cross_home(l, id);
     }
+    if (f->ssa_mode) {
+      for (unsigned b = 0; b < n; b++) {
+        if (!g->reachable[b]) continue;
+        const AirBlock *fb = f->block + b;
+        for (unsigned i = fb->start; i < fb->end; i++) {
+          const AirValue *v = f->v + i;
+          if (v->op == AIR_NOP) continue;
+          if (v->op == AIR_CALL && f->calls && (unsigned)v->aux < f->ncalls) {
+            const AirCall *c = &f->calls[v->aux];
+            if (!c->is_short && x->value[v->a + 1].block != b && !air_cross_literal(x, x->value[v->a + 1].root))
+              air_cross_home(l, x->value[v->a + 1].root);
+            for (unsigned j = 0; j < c->nargs; j++) {
+              unsigned av = f->call_args[c->arg_start + j].val;
+              unsigned r = x->value[av + 1].root;
+              if ((x->value[r].block != b || x->value[r].phi) && !air_cross_literal(x, r))
+                air_cross_home(l, r);
+            }
+            if (c->has_vargc_val) {
+              unsigned r = x->value[c->vargc_val + 1].root;
+              if ((x->value[r].block != b || x->value[r].phi) && !air_cross_literal(x, r))
+                air_cross_home(l, r);
+            }
+            continue;
+          }
+          int ar = air_mode_arity(v->op, v->aux);
+          unsigned ops[3] = {v->a, v->b, v->c};
+          for (int j = 0; j < ar; j++) {
+            unsigned r = x->value[ops[j] + 1].root;
+            if ((x->value[r].block != b || x->value[r].phi) && !air_cross_literal(x, r))
+              air_cross_home(l, r);
+          }
+        }
+        if (air_exit_has_value(fb->exit)) {
+          unsigned r = x->value[fb->result + 1].root;
+          if ((x->value[r].block != b || x->value[r].phi) && !air_cross_literal(x, r))
+            air_cross_home(l, r);
+        }
+      }
+    }
   }
+  if (f->ncalls) memcpy(o->calls, f->calls, (size_t)f->ncalls * sizeof *o->calls);
+  if (f->ncall_args) memcpy(o->call_args, f->call_args, (size_t)f->ncall_args * sizeof *o->call_args);
   unsigned *map = l->map;
   for (unsigned b = 0; b < n; b++) {
     const AirBlock *old = f->block + b;
     AirBlock *bb = o->block + block[b];
     *bb = *old;
     bb->start = o->nv;
+    bb->param_start = o->nv;
+    bb->edge_first = UINT32_MAX;
+    bb->flags &= (uint16_t)~(AIR_BLOCK_HAS_PARAMS | AIR_BLOCK_HAS_EDGES);
     for (unsigned i = old->start; i < old->end; i++) {
       AirValue v = f->v[i];
       unsigned id = x->value[i + 1].root;
@@ -1598,12 +1761,22 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
         continue;
       }
       int ar = air_mode_arity(v.op, v.aux);
+#define AIR_CROSS_OP_USE(op_id) ( \
+  (f->ssa_mode && ((x->value[(op_id)+1].block != b) || x->value[(op_id)+1].phi)) \
+    ? air_cross_block_read(l, x->value[(op_id)+1].root, b) : map[(op_id)])
       if (ar >= 1 || (v.op == AIR_CALL && !f->calls[v.aux].is_short))
-        v.a = map[v.a];
+        v.a = AIR_CROSS_OP_USE(v.a);
       if (ar >= 2)
-        v.b = map[v.b];
+        v.b = AIR_CROSS_OP_USE(v.b);
       if (ar == 3)
-        v.c = map[v.c];
+        v.c = AIR_CROSS_OP_USE(v.c);
+      if (f->ssa_mode && v.op == AIR_CALL && f->calls && (unsigned)v.aux < f->ncalls) {
+        AirCall *oc = &o->calls[v.aux];
+        for (unsigned j = 0; j < oc->nargs; j++)
+          o->call_args[oc->arg_start + j].val = AIR_CROSS_OP_USE(f->call_args[oc->arg_start + j].val);
+        if (oc->has_vargc_val)
+          oc->vargc_val = AIR_CROSS_OP_USE(f->calls[v.aux].vargc_val);
+      }
       if(v.op==AIR_LADDR){
         if((unsigned)v.aux>=f->nb)return 0;
         v.aux=(int)block[(unsigned)v.aux];
@@ -1624,7 +1797,8 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       }
     }
     if (air_exit_has_value(bb->exit))
-      bb->result = map[old->result];
+      bb->result = AIR_CROSS_OP_USE(old->result);
+#undef AIR_CROSS_OP_USE
     unsigned first = g->off[b], end = g->off[b + 1];
     if (l->loan_id && b == l->loan_pre) {
       AirCrossValue *d = x->value + l->loan_id;
@@ -1633,7 +1807,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       air_cross_emit(l, (AirValue){.op = AIR_VSET, .type = d->type, .a = value, .imm = l->loan_home - 1});
     }
     if (g->reachable[b] && end - first == 1) {
-      air_cross_emit_hoists(l, first, b, old->line, 0);
+      air_cross_emit_hoists(l, first, b, air_block_line(f, b), 0);
       air_cross_transfer(l, first, ordinal[first], block[b], block[g->to[first]], moves[first]);
     }
     bb->end = o->nv;
@@ -1665,7 +1839,7 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
     if (bb->exit == AIR_JNZ && split[first]) {
       AirBlock *edge = o->block + split[first];
       edge->start = o->nv;
-      air_cross_emit_hoists(l, first, b, old->line, 1);
+      air_cross_emit_hoists(l, first, b, air_block_line(f, b), 1);
       air_cross_transfer(l, first, ordinal[first], split[first], block[g->to[first]], moves[first]);
       edge->end = o->nv;
       edge->exit = AIR_JMP;
@@ -1677,21 +1851,23 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       AirBlock *edge = o->block + split[e];
       edge->start = o->nv;
       unsigned hpre = x->hoist_pre ? x->hoist_pre[e] : 0;
-      air_cross_emit_hoists(l, e, hpre, hpre < n ? f->block[hpre].line : 0, 1);
+      air_cross_emit_hoists(l, e, hpre, hpre < n ? air_block_line(f, hpre) : 0, 1);
       air_cross_transfer(l, e, ordinal[e], split[e], block[g->to[e]], moves[e]);
       edge->end = o->nv;
       edge->exit = AIR_JMP;
       edge->target = block[g->to[e]];
     }
-  for (unsigned i = 0; i < f->ncalls; i++) {
-    o->calls[i] = f->calls[i];
-    if (o->calls[i].has_vargc_val)
-      o->calls[i].vargc_val = map[f->calls[i].vargc_val];
-  }
-  for (unsigned i = 0; i < f->ncall_args; i++) {
-    o->call_args[i] = f->call_args[i];
-    if (f->call_args[i].val < m)
-      o->call_args[i].val = map[f->call_args[i].val];
+  if (!f->ssa_mode) {
+    for (unsigned i = 0; i < f->ncalls; i++) {
+      o->calls[i] = f->calls[i];
+      if (o->calls[i].has_vargc_val)
+        o->calls[i].vargc_val = map[f->calls[i].vargc_val];
+    }
+    for (unsigned i = 0; i < f->ncall_args; i++) {
+      o->call_args[i] = f->call_args[i];
+      if (f->call_args[i].val < m)
+        o->call_args[i].val = map[f->call_args[i].val];
+    }
   }
   if(l->project_hints&&f->source_hints){
     /* Source probability belongs to the validated source branch, not its
@@ -1703,9 +1879,9 @@ static inline int air_cross_lower(AirCross *x, AirCrossLower *l) {
       if(g->off[b+1]-old!=2||g->to[old+1]!=f->block[b].target)return 0;
       unsigned next=split[old+1]?split[old+1]:block[g->to[old+1]];
       if(o->block[bb].exit!=AIR_JNZ||o->block[bb].target!=next||
-         o->block[bb].line!=f->block[b].line)continue;
+         air_block_line(o,bb)!=air_block_line(f,b))continue;
       if(!l->hint_rows){l->hint_rows=calloc(nb,sizeof *l->hint_rows);if(!l->hint_rows)return 0;}
-      l->hint_rows[bb]=(AirSourceEdge){next,o->block[bb].line,(uint16_t)h};
+      l->hint_rows[bb]=(AirSourceEdge){next,air_block_line(o,bb),(uint16_t)h};
     }
     if(l->hint_rows){l->hints=(AirSourceHints){nb,l->hint_rows};o->source_hints=&l->hints;}
   }

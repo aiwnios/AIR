@@ -123,6 +123,13 @@ static int x64_cross_collapse(AirCross *x) {
   return 1;
 }
 #include "x64_ra_budget.h"
+/* Frame bases can be re-created in each use block and folded into its
+ * addressing modes. Edge inputs and hoists still request real homes. */
+static int x64ra_ssa_operand_home(X64Ra *p, AirCross *x, unsigned r, unsigned b) {
+  if (!x->value[r].phi && x->value[r].block == b) return 1;
+  if (r && r <= x->f->nv && x->f->v[r-1].op == AIR_FRAME_ADDR) return 1;
+  return x64ra_home(p,r);
+}
 static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
   const AirFunction *f=x->f;unsigned size=x->max_id+1u;
   if(!x64ra_fits_shape(f->nv,f->nb,f->nvars,0)||
@@ -141,7 +148,7 @@ static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
   /* Until now only an estimate was available. Charge actual expanded SSA
    * IDs and phi inputs before allocating the object bank; never wrap a
    * 32-bit capacity and leave the prior allocation intact on decline. */
-  uint64_t capacity=(uint64_t)p->extra+2ull*f->nv+4ull*x->ni+16u;
+  uint64_t capacity=(uint64_t)p->extra+(f->ssa_mode?4ull:2ull)*f->nv+f->ncall_args+4ull*x->ni+16u;
   if(capacity+1u>(96ull<<20)/sizeof *p->bank.obj)return 0;
   unsigned n=(unsigned)capacity;
   p->bank.obj=calloc((size_t)n+1,sizeof *p->bank.obj);
@@ -172,6 +179,39 @@ static int x64ra_prepare(X64Ra *p,AirCross *x,AirCrossLower *l) {
     if(x->hoist_edge&&x->hoist_edge[i+1])continue;
     unsigned id=x->value[i+1].root;
     if((x->value[id].phi||x->value[id].block!=x->graph.block[i])&&!x64ra_home(p,id))return 0;
+  }
+  if(f->ssa_mode){
+    for(unsigned b=0;b<f->nb;b++){
+      if(!x->graph.reachable[b])continue;
+      const AirBlock *fb=f->block+b;
+      for(unsigned i=fb->start;i<fb->end;i++){
+        const AirValue *v=f->v+i;
+        if(v->op==AIR_NOP)continue;
+        if(v->op==AIR_CALL&&f->calls&&(unsigned)v->aux<f->ncalls){
+          const AirCall *c=&f->calls[v->aux];
+          if(!c->is_short){unsigned r=x->value[v->a+1].root;if(!x64ra_ssa_operand_home(p,x,r,b))return 0;}
+          for(unsigned j=0;j<c->nargs;j++){
+            unsigned r=x->value[f->call_args[c->arg_start+j].val+1].root;
+            if(!x64ra_ssa_operand_home(p,x,r,b))return 0;
+          }
+          if(c->has_vargc_val){
+            unsigned r=x->value[c->vargc_val+1].root;
+            if(!x64ra_ssa_operand_home(p,x,r,b))return 0;
+          }
+          continue;
+        }
+        int ar=air_mode_arity(v->op,v->aux);
+        unsigned ops[3]={v->a,v->b,v->c};
+        for(int j=0;j<ar;j++){
+          unsigned r=x->value[ops[j]+1].root;
+          if(!x64ra_ssa_operand_home(p,x,r,b))return 0;
+        }
+      }
+      if(air_exit_has_value(fb->exit)){
+        unsigned r=x->value[fb->result+1].root;
+        if(!x64ra_ssa_operand_home(p,x,r,b))return 0;
+      }
+    }
   }
   if(x->hoist_edge){
     for(unsigned i=0;i<f->nv;i++)if(x->hoist_edge[i+1]){
@@ -375,7 +415,7 @@ static int x64ra_roles(const AirFunction *f,unsigned i,X64Layout *l,unsigned *gm
   case AIR_BYTE_XLAT:case AIR_BYTE_SCAN_LUT:case AIR_CUSE:case AIR_STRCPY:case AIR_BLIT_KEY8:*gm=x64_call_clobber_gprs();*xm=0xffff;return 1;
   case AIR_GF2P8AFFINE:case AIR_CLMUL:*xm=0x3u;return 1;
   case AIR_PREFETCH:case AIR_MEMORY:
-  case AIR_X64_PAUSE:case AIR_SYSV_VA_START:case AIR_STACK_ALLOC:case AIR_STACK_SAVE:
+  case AIR_X64_PAUSE:case AIR_FENCE:case AIR_SYSV_VA_START:case AIR_STACK_ALLOC:case AIR_STACK_SAVE:
   case AIR_STACK_RESTORE:case AIR_PIN_GET:case AIR_PIN_SET:case AIR_PIN_ADDR:
   case AIR_X64_ABS_ADDR32:
   case AIR_SHORT_ADDR:case AIR_DATA_ADDR:case AIR_FRAME_ADDR:case AIR_LADDR:

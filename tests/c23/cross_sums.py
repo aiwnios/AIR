@@ -228,7 +228,19 @@ with tempfile.TemporaryDirectory() as work:
                     for name in ('stripe', 'revstripe'):
                         assert body(name).count('vpmovzxbd') == (2 if wide else 0), body(name)
                         if wide:
-                            loop = body(name).split('vpmovzxbd', 1)[1].split('jae', 1)[0]
+                            # The edge-copy block can turn a taken JAE into
+                            # a forward JB followed by a backward JMP.
+                            rows = [(int(m[1], 16), m[2]) for m in re.finditer(
+                                r"(?m)^\s*([0-9a-f]+):[^\n]*?\t([^\t\n]+)$", body(name))]
+                            loops = []
+                            for pc, ins in rows:
+                                br = re.match(r"(?:jae|jmp)\s+([0-9a-f]+)\s+<", ins)
+                                if br and int(br[1], 16) < pc:
+                                    span = "\n".join(op for pos, op in rows if int(br[1], 16) <= pos <= pc)
+                                    if span.count("vpmovzxbd") == 2:
+                                        loops.append(span)
+                            assert len(loops) == 1, body(name)
+                            loop = loops[0]
                             assert loop.count('vpaddd') == 2 and '[rbp' not in loop and '[rsp' not in loop
                     for name in ('prefix', 'truncated', 'observable', 'writing', 'sparse', 'predec',
                                  'hole', 'gap', 'dependent', 'signedbyte', 'observed', 'wrongtrip'):

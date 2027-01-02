@@ -31,6 +31,76 @@ typedef struct {
  * into the current frame was passed to a callee, stored into memory, saved in
  * a virtual variable, or otherwise escaped the frame's lifetime. */
 static int air_tco_frame_escapes(const AirFunction *f) {
+  if (f->ssa_mode) {
+    /* Whole-function SSA frame-escape check over f->v[0..f->nv-1] and edge_args[]. */
+    if (!f->nv) return 0;
+    uint8_t *derived = (uint8_t *)calloc(f->nv, 1);
+    if (!derived) return 1;
+    int escapes = 0, changed = 1;
+    unsigned pass = 0;
+    while (changed && !escapes && pass++ < 8u) {
+      changed = 0;
+      for (unsigned k = 0; k < f->nb && !escapes; k++) {
+        const AirBlock *b = &f->block[k];
+        for (unsigned i = b->start; i < b->end && !escapes; i++) {
+          const AirValue *v = &f->v[i];
+          if (v->op == AIR_NOP) continue;
+          if (v->op == AIR_FRAME_ADDR) {
+            if (!derived[i]) { derived[i] = 1; changed = 1; }
+            continue;
+          }
+          if (v->op == AIR_CALL) {
+            const AirCall *c = &f->calls[v->aux];
+            if (!c->is_short && v->a < f->nv && derived[v->a]) { escapes = 1; break; }
+            if (c->has_vargc_val && c->vargc_val < f->nv && derived[c->vargc_val]) { escapes = 1; break; }
+            for (unsigned j = 0; j < c->nargs; j++) {
+              unsigned av = f->call_args[c->arg_start + j].val;
+              if (av < f->nv && derived[av]) { escapes = 1; break; }
+            }
+            continue;
+          }
+          int arity = air_mode_arity(v->op, v->aux);
+          int da = (arity >= 1 && v->a < f->nv && derived[v->a]);
+          int db = (arity >= 2 && v->b < f->nv && derived[v->b]);
+          int dc = (arity == 3 && v->c < f->nv && derived[v->c]);
+          if (!da && !db && !dc) continue;
+          AirAaUse use = air_aa_derive_use(v, da, db, dc);
+          if (use == AIR_AA_USE_ESCAPE) escapes = 1;
+          else if (use == AIR_AA_USE_DERIVED && !derived[i]) { derived[i] = 1; changed = 1; }
+        }
+        if (!escapes && air_exit_has_value(b->exit) && b->result < f->nv && derived[b->result])
+          escapes = 1;
+        /* Propagate derived bits across SSA edge tuples into destination PHIs. */
+        uint32_t ef = air_block_edge_first(b);
+        if (!escapes && ef != UINT32_MAX && f->edge_arg_off && f->edge_args) {
+          unsigned ned = 0;
+          if (b->exit == AIR_JMP || b->exit == AIR_NEXT) ned = 1;
+          else if (b->exit == AIR_JNZ) ned = 2;
+          else if (b->exit == AIR_SWITCH && f->switches && b->target < f->nswitches)
+            ned = 1u + f->switches[b->target].count;
+          for (unsigned j = 0; j < ned && ef + j < f->nedges; j++) {
+            unsigned dst = (b->exit == AIR_NEXT) ? (k + 1u) :
+                           (b->exit == AIR_JMP) ? b->target :
+                           (b->exit == AIR_JNZ) ? (j == 0 ? air_jnz_false(b, k) : b->target) :
+                           (j == 0 ? f->switches[b->target].default_block
+                                   : f->switch_cases[f->switches[b->target].start + j - 1u].block);
+            if (dst >= f->nb) continue;
+            uint32_t dps = air_block_param_start(&f->block[dst]);
+            uint32_t a0 = f->edge_arg_off[ef + j], a1 = f->edge_arg_off[ef + j + 1u];
+            for (uint32_t p = 0; p < a1 - a0; p++) {
+              uint32_t av = f->edge_args[a0 + p];
+              if (av < f->nv && derived[av] && dps + p < f->nv && !derived[dps + p]) {
+                derived[dps + p] = 1;
+                changed = 1;
+              }
+            }
+          }
+        }
+      }
+    }
+    free(derived);
+    return escapes;
+  }
   unsigned max_blk = 0;
   for (unsigned k = 0; k < f->nb; k++) {
     unsigned len = f->block[k].end - f->block[k].start;
@@ -379,7 +449,7 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
 
   /* Block 0 (preheader): materialize incoming ABI args into parameter AirVars. */
   unsigned cur = 0;
-  int entry_line = f->block[0].line;
+  int entry_line = air_block_line(f, 0);
   for (unsigned j = 0; j < f->argc; j++) {
     AirType pt = param_types[j];
     unsigned arg_val = cur;
@@ -389,7 +459,7 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
   }
   new_block[0] = (AirBlock){
     .start = 0, .end = cur, .result = 0, .target = 0,
-    .exit = AIR_NEXT, .line = entry_line
+    .exit = AIR_NEXT
   };
 
   /* Old blocks 0..nb-1 shift to 1..nb; old block 0 becomes the loop header (1). */
@@ -438,7 +508,7 @@ static unsigned air_optimize_tail_recursion_ex(AirFunction *f,
       }
       new_block[k + 1] = (AirBlock){
         .start = new_start, .end = cur, .result = 0, .target = 1,
-        .exit = AIR_JMP, .line = b->line
+        .exit = AIR_JMP
       };
     } else {
       AirBlock nb_out = *b;

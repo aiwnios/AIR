@@ -72,6 +72,7 @@ static inline AirOpMemClass air_mode_mem_class(AirOp op, int aux) {
   case AIR_X64_V128_MOVNTDQ:
   case AIR_RAW_ASM:
   case AIR_X64_PAUSE:
+  case AIR_FENCE:
   case AIR_SYSV_VA_START:
   case AIR_C_REG_GUARD:
   case AIR_I128_BIN:case AIR_I128_SHIFT:case AIR_I128_FROM:case AIR_I128_TO:case AIR_I128_CMP:

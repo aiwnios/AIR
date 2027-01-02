@@ -27,7 +27,7 @@ int main(void) {
   AirFunction f={.block=d,.nb=5};X64RegionFreq r=model(&f,&g);
   REQUIRE(near(r.freq[0],1)&&near(r.freq[1],.5)&&near(r.freq[2],.5)&&near(r.freq[3],1)&&r.freq[4]==0);
   release(&g,&r);
-  AirSourceEdge se[5]={[0]={2,17,901}};AirSourceHints sh={5,se};d[0].line=17;
+  AirSourceEdge se[5]={[0]={2,17,901}};AirSourceHints sh={5,se};int dl[5]={17};f.block_lines=dl;f.block_line_cap=5;
   f.source_hints=&sh;f.x64_opt_flags|=AIR_OPT_FEATURES;air_features_set(&f.features,AIR_OPT_FEATURE_SOURCE_HINTS,1);
   r=model(&f,&g);REQUIRE(near(r.freq[2],.9)&&!r.measured);release(&g,&r);
   se[0].line++;r=model(&f,&g);REQUIRE(near(r.freq[2],.5));release(&g,&r);se[0].line--;

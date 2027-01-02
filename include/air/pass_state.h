@@ -150,7 +150,7 @@ static inline int air_analysis_build(const AirFunction *f, AirAnalysis *an) {
         }
         continue;
       }
-      case AIR_RAW_ASM: case AIR_BOUNDS_CHECK: case AIR_X64_PAUSE:
+      case AIR_RAW_ASM: case AIR_BOUNDS_CHECK: case AIR_X64_PAUSE: case AIR_FENCE:
       case AIR_WASM_TRY: case AIR_WASM_LONGJMP: case AIR_WASM_AOT_YIELD:
         bf |= AIR_BLK_HAS_BARRIER; break;
       case AIR_ADD: case AIR_SUB: case AIR_MUL:

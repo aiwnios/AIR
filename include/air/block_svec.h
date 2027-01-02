@@ -237,6 +237,8 @@ static void air_free_svec_copy(AirFunction *f) {
   free(f->block);
   free(f->vars);
   free(f->call_args);
+  free(f->edge_arg_off);
+  free(f->edge_args);
   memset(f, 0, sizeof *f);
 }
 
@@ -256,6 +258,12 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
                   : 0u;
 
   *out = *f;
+  out->block_lines = NULL;
+  out->block_line_cap = 0;
+  out->edge_arg_off = NULL;
+  out->edge_args = NULL;
+  out->edge_cap = 0;
+  out->edge_arg_cap = 0;
   out->v = NULL;
   out->block = NULL;
   out->vars = NULL;
@@ -396,6 +404,20 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
     const AirBlock *sb = &f->block[k];
     AirBlock *db = &out->block[k];
     *db = *sb;
+    if (f->ssa_mode) {
+      db->param_start = buf.nv;
+      uint32_t ps = air_block_param_start(sb);
+      for (uint32_t i = ps; i < sb->start; i++) {
+        AirValue pv = f->v[i];
+        if (pv.type == AIR_SVEC) {
+          pv.type = (mode == AIR_SVEC_MODE_SCALAR)
+                    ? (air_is_float_type(val_et[i]) ? val_et[i] : AIR_I64)
+                    : vec_ty;
+          pv.vec_bytes = (pv.type == AIR_SVEC) ? vec_vb : 0u;
+        }
+        if (!svec_emit(&buf, pv, &map[i])) goto fail_buf;
+      }
+    }
     db->start = buf.nv;
 
     for (unsigned i = sb->start; i < sb->end; i++) {
@@ -472,8 +494,12 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
         AirOp op_cm  = AIR_VEC_CMP_MASK;
 
         if (v->op == AIR_SVEC_LOAD) {
+          /* Never silently drop active-lane span predication to a full-width load. */
+          if (air_form_kind(v->form) == AIR_FORM_SPAN) goto fail_buf;
           if (!svec_emit(&buf, (AirValue){.op=op_ld,.type=vec_ty,.vec_bytes=vec_vb,.a=ma,.aux=v->aux,.line=ln}, &map[i])) goto fail_buf;
         } else if (v->op == AIR_SVEC_STORE) {
+          /* Never silently drop active-lane span predication to a full-width store. */
+          if (air_form_kind(v->form) == AIR_FORM_SPAN) goto fail_buf;
           if (!svec_emit(&buf, (AirValue){.op=op_st,.type=vec_ty,.vec_bytes=vec_vb,.a=ma,.b=mb,.line=ln}, &map[i])) goto fail_buf;
         } else if (v->op == AIR_SVEC_SPLAT) {
           if (mode == AIR_SVEC_MODE_X64_V128 && eb < 4) {
@@ -715,6 +741,25 @@ static int air_lower_svec_copy_mode(AirTarget target, const AirFunction *f, AirF
     for (unsigned j = 0; j < f->ncall_args; j++) {
       if (out->call_args[j].val < f->nv)
         out->call_args[j].val = map[out->call_args[j].val];
+    }
+  }
+
+  /* Clone and remap SSA edge tuples when f->ssa_mode != 0. */
+  if (f->ssa_mode && f->nedges && f->edge_arg_off) {
+    out->edge_arg_off = (uint32_t *)malloc((f->nedges + 1u) * sizeof(uint32_t));
+    if (!out->edge_arg_off) goto fail_buf;
+    memcpy(out->edge_arg_off, f->edge_arg_off, (f->nedges + 1u) * sizeof(uint32_t));
+    out->nedges = f->nedges;
+    out->edge_cap = f->nedges;
+    if (f->nedge_args && f->edge_args) {
+      out->edge_args = (uint32_t *)malloc(f->nedge_args * sizeof(uint32_t));
+      if (!out->edge_args) goto fail_buf;
+      for (uint32_t j = 0; j < f->nedge_args; j++) {
+        uint32_t u = f->edge_args[j];
+        out->edge_args[j] = (u == UINT32_MAX || u >= f->nv) ? u : map[u];
+      }
+      out->nedge_args = f->nedge_args;
+      out->edge_arg_cap = f->nedge_args;
     }
   }
 

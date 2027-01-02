@@ -810,3 +810,81 @@ static inline void s390x_shhhr(AirS390xCode *s, unsigned r1, unsigned r2, unsign
   s390x_rrf_m(s, 0xb9c9u, r1, r2, r3);
 }
 
+/* Storage-to-storage logical AND/OR (SS-a: NC 0xD4, OC 0xD6; length encoded as len-1). */
+static inline void s390x_nc(AirS390xCode *s, unsigned len,
+                            unsigned b1, unsigned d1, unsigned b2, unsigned d2) {
+  uint64_t w = ((uint64_t)0xd4u << 40) | ((uint64_t)((len - 1u) & 0xffu) << 32) |
+               ((uint64_t)(b1 & 15u) << 28) | ((uint64_t)(d1 & 0xfffu) << 16) |
+               ((uint64_t)(b2 & 15u) << 12) | (uint64_t)(d2 & 0xfffu);
+  s390x_emit48(s, w);
+}
+static inline void s390x_oc(AirS390xCode *s, unsigned len,
+                            unsigned b1, unsigned d1, unsigned b2, unsigned d2) {
+  uint64_t w = ((uint64_t)0xd6u << 40) | ((uint64_t)((len - 1u) & 0xffu) << 32) |
+               ((uint64_t)(b1 & 15u) << 28) | ((uint64_t)(d1 & 0xfffu) << 16) |
+               ((uint64_t)(b2 & 15u) << 12) | (uint64_t)(d2 & 0xfffu);
+  s390x_emit48(s, w);
+}
+
+/* Branch on Index High / Low-or-Equal 64-bit (RSY-a: BXHG 0xEB..44, BXLEG 0xEB..45).
+ * Matches signed comparison of the UPDATED index register r1 against even/odd pair r3. */
+static inline void s390x_bxhg(AirS390xCode *s, unsigned r1, unsigned r3,
+                              unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0x44u, r1, r3, b2, d2);
+}
+static inline void s390x_bxleg(AirS390xCode *s, unsigned r1, unsigned r3,
+                               unsigned b2, int32_t d2) {
+  s390x_rsy(s, 0xebu, 0x45u, r1, r3, b2, d2);
+}
+
+/* Vector Load / Store with Length (VRS-b: VLL 0xE7..37, VSTL 0xE7..3F).
+ * Safe prefix contract: r3 holds highest byte index (bytes - 1) for bytes > 0;
+ * callers MUST guard bytes == 0 before executing VLL/VSTL. */
+static inline void s390x_vll(AirS390xCode *s, unsigned v1, unsigned r3,
+                             unsigned b2, unsigned d2) {
+  unsigned rxb = s390x_vrxb(v1, 0, 0, 0);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(r3 & 15u) << 32) | ((uint64_t)(b2 & 15u) << 28) |
+               ((uint64_t)(d2 & 0xfffu) << 16) | ((uint64_t)rxb << 8) | 0x37u;
+  s390x_emit48(s, w);
+}
+static inline void s390x_vstl(AirS390xCode *s, unsigned v1, unsigned r3,
+                              unsigned b2, unsigned d2) {
+  unsigned rxb = s390x_vrxb(v1, 0, 0, 0);
+  uint64_t w = ((uint64_t)0xe7u << 40) | ((uint64_t)(v1 & 15u) << 36) |
+               ((uint64_t)(r3 & 15u) << 32) | ((uint64_t)(b2 & 15u) << 28) |
+               ((uint64_t)(d2 & 0xfffu) << 16) | ((uint64_t)rxb << 8) | 0x3fu;
+  s390x_emit48(s, w);
+}
+
+/* Safe VLL/VSTL prefix helper: skips zero active bytes and passes (bytes - 1). */
+static inline void s390x_vll_safe_prefix(AirS390xCode *s, unsigned v1,
+                                         unsigned r_bytes, unsigned r_tmp,
+                                         unsigned b_addr) {
+  s390x_ri(s, 0xa7u, r_tmp, 0x9u, 0);         /* lghi r_tmp, 0 */
+  s390x_rre(s, 0xb921u, r_bytes, r_tmp);      /* clgr r_bytes, 0 */
+  unsigned br_skip = s->len;
+  s390x_brc(s, 8u, 0);                        /* je skip (if bytes == 0) */
+  s390x_mov(s, r_tmp, r_bytes);
+  s390x_ri(s, 0xa7u, r_tmp, 0xbu, -1);        /* aghi r_tmp, -1 (bytes - 1) */
+  s390x_vll(s, v1, r_tmp, b_addr, 0u);
+  int16_t skip_hw = (int16_t)(((int)s->len - (int)br_skip) / 2);
+  s->bytes[br_skip + 2u] = (uint8_t)((uint16_t)skip_hw >> 8);
+  s->bytes[br_skip + 3u] = (uint8_t)((uint16_t)skip_hw & 0xffu);
+}
+
+static inline void s390x_vstl_safe_prefix(AirS390xCode *s, unsigned v1,
+                                          unsigned r_bytes, unsigned r_tmp,
+                                          unsigned b_addr) {
+  s390x_ri(s, 0xa7u, r_tmp, 0x9u, 0);         /* lghi r_tmp, 0 */
+  s390x_rre(s, 0xb921u, r_bytes, r_tmp);      /* clgr r_bytes, 0 */
+  unsigned br_skip = s->len;
+  s390x_brc(s, 8u, 0);                        /* je skip (if bytes == 0) */
+  s390x_mov(s, r_tmp, r_bytes);
+  s390x_ri(s, 0xa7u, r_tmp, 0xbu, -1);        /* aghi r_tmp, -1 (bytes - 1) */
+  s390x_vstl(s, v1, r_tmp, b_addr, 0u);
+  int16_t skip_hw = (int16_t)(((int)s->len - (int)br_skip) / 2);
+  s->bytes[br_skip + 2u] = (uint8_t)((uint16_t)skip_hw >> 8);
+  s->bytes[br_skip + 3u] = (uint8_t)((uint16_t)skip_hw & 0xffu);
+}
+

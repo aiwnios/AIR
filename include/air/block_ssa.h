@@ -812,7 +812,7 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
                                      .a = pval, .imm = slot};
           f->vars[slot].uses++;
           unsigned blk = f->nb++;
-          f->block[blk] = (AirBlock){.start=start, .end=f->nv, .result=0, .target=merge, .exit=AIR_JMP, .line=0};
+          f->block[blk] = (AirBlock){.start=start, .end=f->nv, .result=0, .target=merge, .exit=AIR_JMP};
           if ((f->block[pr].exit == AIR_JMP || f->block[pr].exit == AIR_JNZ) &&
               f->block[pr].target == merge)
             f->block[pr].target = blk;
@@ -899,7 +899,7 @@ static inline AirVSsaStats air_vector_ssa_policy(AirFunction *f, AirAllocation *
       f->v[f->nv++] = (AirValue){.op = AIR_V128_BIN_MEM, .type = AIR_U64,
                                  .a = pdst, .b = psrc, .c = psrc, .aux = AIR_VEC_OR};
       unsigned q = f->nb++;
-      f->block[q] = (AirBlock){.start=start, .end=f->nv, .result=0, .target=pending_merge, .exit=AIR_JMP, .line=0};
+      f->block[q] = (AirBlock){.start=start, .end=f->nv, .result=0, .target=pending_merge, .exit=AIR_JMP};
       /* Every predecessor edge was validated as an explicit jump target. */
       if ((f->block[p].exit == AIR_JMP || f->block[p].exit == AIR_JNZ) &&
           f->block[p].target == pending_merge)

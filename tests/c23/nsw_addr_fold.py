@@ -97,14 +97,29 @@ with tempfile.TemporaryDirectory() as work:
     # Under native 32-bit AIR_I32, `i` is a 32-bit IV widened once for SIB
     # indexing, while `i + 1` folds directly into the `+0x4` displacement with
     # ZERO `lea 0x1(...)` and at most one reg-to-reg `movslq` inside the loop.
-    loop_m = re.search(r"\bjmp\b.*?\n(.*?\bjl\b[^\n]*)", body_loop, re.S)
-    assert loop_m, f"could not locate loop body in sum_next:\n{body_loop}"
-    assert not re.search(r"\blea\s+0x1\(", loop_m.group(1)), (
-        f"unexpected unwrapped i+1 lea inside NSW sum_next loop:\n{loop_m.group(1)}"
+    # Both rotated and top-tested loops are legal. Inspect the entire
+    # backward branch span, including the comparison and its target.
+    offsets = {}
+    loop = ""
+    for line in body_loop.splitlines(keepends=True):
+        addr = re.match(r"\s*([0-9a-f]+):", line)
+        if not addr:
+            continue
+        pc = int(addr[1], 16)
+        offsets[pc] = body_loop.index(line)
+        jump = re.search(r"\bj\w+\s+([0-9a-f]+)\s+<sum_next", line)
+        if jump and int(jump[1], 16) < pc:
+            loop = body_loop[offsets[int(jump[1], 16)]:offsets[pc] + len(line)]
+            break
+    assert re.search(r"0x4\(%r\w+,%r\w+,4\)", loop), (
+        f"could not locate loop with indexed load in sum_next:\n{body_loop}"
     )
-    sext_cnt = len(re.findall(r"movslq\s+%(?:e[a-z]+|r(?:[89]|1[0-5])d),%r", loop_m.group(1)))
+    assert not re.search(r"\blea\s+0x1\(", loop), (
+        f"unexpected unwrapped i+1 lea inside NSW sum_next loop:\n{loop}"
+    )
+    sext_cnt = len(re.findall(r"movslq\s+%(?:e[a-z]+|r(?:[89]|1[0-5])d),%r", loop))
     assert sext_cnt <= 1, (
-        f"unexpected extra reg-to-reg movslq ({sext_cnt}) inside NSW sum_next loop:\n{loop_m.group(1)}"
+        f"unexpected extra reg-to-reg movslq ({sext_cnt}) inside NSW sum_next loop:\n{loop}"
     )
 
     # 2. -fwrapv (-O2 -fwrapv, NSW suppressed): exact wrap semantics + no NSW fold

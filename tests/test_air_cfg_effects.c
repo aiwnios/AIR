@@ -90,8 +90,6 @@ static void init(Fixture *t, enum Kind kind) {
   t->b[JOIN]=(AirBlock){.start=7,.end=21,.exit=AIR_JNZ,.result=20,.target=TRUE};
   t->b[FALSE]=(AirBlock){.start=21,.end=22,.exit=AIR_RET,.result=21};
   t->b[TRUE]=(AirBlock){.start=22,.end=23,.exit=AIR_RET,.result=22};
-  /* Stable identity tags: unreachable-block cleanup renumbers blocks. */
-  for(unsigned k=0;k<6;k++) t->b[k].line=(int)(100+k);
   t->slot=(AirVar){.type=AIR_U64};
   t->call=(AirCall){.nargs=1};
   t->arg=(AirCallArg){.val=13};
@@ -101,12 +99,14 @@ static void init(Fixture *t, enum Kind kind) {
                    .calls=&t->call,.call_args=&t->arg,
                    .ncalls=kind==CALL_PREFIX,.ncall_args=kind==CALL_PREFIX,
                    .callcap=1,.call_argcap=1};
+  /* Stable identity tags: unreachable-block cleanup renumbers blocks. */
+  for(unsigned k=0;k<6;k++) air_block_set_line(&t->f,k,(int)(100+k));
   assert(air_valid(&t->f));
 }
 
 /* Resolve a fixture block by its tag after the optimizer renumbered blocks. */
 static unsigned block_by_line(const AirFunction *f, int line) {
-  for(unsigned k=0;k<f->nb;k++) if(f->block[k].line==line) return k;
+  for(unsigned k=0;k<f->nb;k++) if(air_block_line(f,k)==line) return k;
   return UINT32_MAX;
 }
 

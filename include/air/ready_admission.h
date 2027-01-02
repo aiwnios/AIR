@@ -38,5 +38,5 @@ static inline uint32_t air_ready_common_rejections(const AirFunction *f,
 static inline uint32_t air_ready_native_rejections(const AirFunction *f) {
   uint32_t reject = air_ready_common_rejections(f, AIR_READY_NATIVE_MAX_BLOCKS);
   if (!f) return reject;
-  return reject | air_ready_reject_if(AIR_READY_EMPTY_CFG, f->nb == 0);
+  return reject | air_ready_reject_if(AIR_READY_EMPTY_CFG, f->nb == 0 || f->ssa_mode != 0);
 }

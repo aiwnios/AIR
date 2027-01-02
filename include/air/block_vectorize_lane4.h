@@ -1073,8 +1073,8 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
   /* 2. Preheader pack block `pack_bk`: store acc[0..3] -> load AIR_SVEC
    *    v_acc[0..nvecs-1] and splat loop-invariant constants/scalars. */
   {
-    int line = f->block[best.body].line;
-    AirBlock pk = {.start = pos, .line = line};
+    int line = air_block_line(f, best.body);
+    AirBlock pk = {.start = pos};
     for (unsigned a = 0; a < 4u; ++a) {
       unsigned fa = pos++;
       nv[fa] = (AirValue){
@@ -1150,8 +1150,8 @@ static inline int air_vp_try_lane4(const AirFunction *f, AirFunction *w,
 
   /* 3. Exit unpack block `unpack_bk`: store v_acc[0..nvecs-1] -> load acc[0..3]. */
   {
-    int line = f->block[best.body].line;
-    AirBlock up = {.start = pos, .line = line};
+    int line = air_block_line(f, best.body);
+    AirBlock up = {.start = pos};
     for (unsigned vi = 0; vi < best.nvecs; ++vi) {
       unsigned fa = pos++;
       nv[fa] = (AirValue){

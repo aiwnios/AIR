@@ -19,6 +19,7 @@
 #include "block_ir.h"
 #include "s390x_nnpa_graph.h"
 #include "cuda_coproc.h"
+#include "cpu_coproc.h"
 #include <stdint.h>
 
 typedef struct {
@@ -50,17 +51,39 @@ typedef struct {
                              const unsigned *nvars_arr);
 } AirCoprocOps;
 
+/* Process-wide provider slot shared across all translation units (strong
+ * definition in src/air.c; weak fallback lets header-only tests link without
+ * libair while still merging to one global symbol across TUs). */
+#if defined(AIR_COPROC_STRONG_SLOT)
+const AirCoprocOps *air_coproc_registered_ops = NULL;
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) const AirCoprocOps *air_coproc_registered_ops = NULL;
+#else
+extern const AirCoprocOps *air_coproc_registered_ops;
+#endif
+
 static inline const AirCoprocOps **air_coproc_ops_slot(void) {
-  static const AirCoprocOps *registered = NULL;
-  return &registered;
+  return &air_coproc_registered_ops;
 }
 
 static inline void air_register_coproc_ops(const AirCoprocOps *ops) {
-  *air_coproc_ops_slot() = ops;
+  __atomic_store_n(&air_coproc_registered_ops, ops, __ATOMIC_RELEASE);
+}
+
+static inline const AirCoprocOps *air_get_cpu_simd_coproc_ops(void) {
+  static const AirCoprocOps cpu_simd_ops = {
+      "cpu-simd-256",
+      air_cpu_coproc_slot_live,
+      air_cpu_coproc_liveness_and_interference,
+      air_cpu_coproc_batch_liveness_and_interference,
+      air_cpu_coproc_csr_fixpoint,
+      NULL,
+  };
+  return &cpu_simd_ops;
 }
 
 static inline const AirCoprocOps *air_get_coproc_ops(void) {
-  const AirCoprocOps *ops = *air_coproc_ops_slot();
+  const AirCoprocOps *ops = __atomic_load_n(&air_coproc_registered_ops, __ATOMIC_ACQUIRE);
   if (ops) return ops;
 #if defined(__s390x__) && defined(__linux__)
   static const AirCoprocOps z17_nnpa_ops = {

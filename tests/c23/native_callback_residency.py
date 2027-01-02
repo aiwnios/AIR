@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Proven callback scope, independent opt-outs, private closed epochs."""
-import re, shutil, subprocess as sp, sys, tempfile
+import os, re, shutil, subprocess as sp, sys, tempfile
 from pathlib import Path
 cc=Path(sys.argv[1]).resolve(); gcc=shutil.which('gcc') or 'cc'
 source=r'''
@@ -107,12 +107,23 @@ with tempfile.TemporaryDirectory() as work:
    if mode in ('base','explicit-off','no-proven'): assert not metrics,(tier,mode,metrics)
    obj=p/'fixture.o';run(cc,tier,*flags,'-c',c,'-o',obj)
    lowered=int(re.search(r'# AIR lowered closed_owner: values=(\d+)',asm.read_text())[1])
-   if mode=='base':baseline=obj.read_bytes();base_values=lowered
+   if mode in ('base','res'):
+    # Direct import already eliminates the slot reads/writes. Check the
+    # number of imported homes and keep the original slot IR size check.
+    slots=int(re.search(r'# AIR SSA closed_owner: slots=(\d+)',asm.read_text())[1])
+    legacy=p/'legacy.s'
+    run(cc,tier,*flags,'-S','-fverbose-asm','--air-opt-stats',c,'-o',legacy,
+        env=dict(os.environ,AIR_DIRECT_SSA='0'))
+    old=int(re.search(r'# AIR lowered closed_owner: values=(\d+)',legacy.read_text())[1])
+   if mode=='base':
+    baseline=obj.read_bytes();base_values=lowered;base_slots=slots;base_old=old
    if mode=='res':
     res_bytes=obj.read_bytes()
     # The backend may coalesce both versions to identical bytes. Require
     # direct evidence that residency removed IR in the intended function.
-    assert lowered<base_values,(tier,mode,lowered,base_values,metrics)
+    assert old<base_old,(tier,mode,old,base_old)
+    assert lowered<=base_values and (lowered<base_values or slots<base_slots),(
+        tier,mode,lowered,base_values,slots,base_slots,metrics)
    if mode=='default':assert obj.read_bytes()==res_bytes
    if mode=='explicit-off':assert obj.read_bytes()==baseline
    print(tier,mode,metrics,expected.decode().strip(),flush=True)

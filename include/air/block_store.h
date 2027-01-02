@@ -209,7 +209,7 @@ static inline int air_bstore_from_fn(AirBlockStore *bs, const AirFunction *f) {
       .target_false = fb->target_false,
       .flags = fb->flags,
       .dead = 0,
-      .line = fb->line,
+      .line = air_block_line(f, k),
     };
     bs->nb = k + 1u;
     uint32_t len = fb->end - fb->start;
@@ -629,7 +629,6 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
       .result = sb->result,
       .target = sb->target,
       .exit = sb->exit,
-      .line = sb->line,
       .target_false = sb->target_false,
       .flags = sb->flags,
     };
@@ -779,6 +778,15 @@ static inline int air_bstore_commit_ex(AirBlockStore *bs, AirFunction *f,
     f->bcap = new_nb;
   }
   f->nb = new_nb;
+  if (f->block_lines) {
+    for (uint32_t nk = 0; nk < new_nb; nk++)
+      air_block_set_line(f, nk, bs->blocks[order[nk]].line);
+  } else {
+    for (uint32_t nk = 0; nk < new_nb; nk++) {
+      if (bs->blocks[order[nk]].line)
+        air_block_set_line(f, nk, bs->blocks[order[nk]].line);
+    }
+  }
 
   if (out_vmap && bs->nv)
     memcpy(out_vmap, vmap, (size_t)bs->nv * sizeof *vmap);
