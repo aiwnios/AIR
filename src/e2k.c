@@ -3,8 +3,10 @@
  * Only the external gateway may issue native call/return operations. */
 #include "private.h"
 #include "air/block_aa.h"
+#include "air/block_licm.h"
 #include "air/block_loop_info.h"
 #include "air/block_sched.h"
+#include "air/block_ssa.h"
 #include "air/e2k.h"
 #include <air/rules/rewrite_target.h>
 #include "e2k_alloc.h"
@@ -40,6 +42,9 @@ typedef struct {
   unsigned scratch_idx, pred_idx, active_guard, spill_greg_mask, promoted_vars, csave_mask;
   unsigned pred_val_id[16], pred_val_n;
   uint8_t pred_val_cond[16];
+  uint8_t pred_val_nleaves[16];
+  uint8_t pred_val_inv[16];
+  uint8_t pred_val_leaves[16][4];
   uint8_t *blk_prior_call;
   unsigned *blk_first_call;
   AirFlow loop_flow;
@@ -101,7 +106,7 @@ typedef struct {
 /* Allocate the full pool once. Mirror only when it costs no extra spill
  * or save. This includes mutable leaf variables and the memcpy scratch run. */
 static int mirror(const Emitter *e) {
-  return e->high <= GPR_LIMIT - 2;
+  return e->high <= AIR_E2K_GPRS - 2;
 }
 #endif
 
@@ -112,7 +117,7 @@ static unsigned gpr(unsigned n) {
   if (n >= AIR_E2K_CSAVE_FIRST)
     return air_e2k_g(26u + (n - AIR_E2K_CSAVE_FIRST));
 #if AIR_E2K_LINK_BYPASS
-  if (n >= GPR_LIMIT - 2) n = AIR_E2K_MIRROR_LR + (n - (GPR_LIMIT - 2));
+  if (n >= AIR_E2K_GPRS - 2) n = AIR_E2K_MIRROR_LR + (n - (AIR_E2K_GPRS - 2));
   else if (n >= AIR_E2K_MIRROR_LR) n += 2;
 #endif
   return n < 64 ? air_e2k_r(n) : air_e2k_b(n - 64);
@@ -120,7 +125,7 @@ static unsigned gpr(unsigned n) {
 
 static unsigned window_high(const Emitter *e) {
 #if AIR_E2K_LINK_BYPASS
-  if (!mirror(e)) return GPR_LIMIT;
+  if (!mirror(e)) return AIR_E2K_GPRS;
   /* Small leaves preserve the mirror, so cannot shrink it out of WD. */
   return e->high < AIR_E2K_MIRROR_LR ? AIR_E2K_MIRROR_FP + 1 : e->high + 2;
 #else
@@ -249,9 +254,8 @@ static int dam_is_store(AirE2kOpcode op) {
 }
 
 static int dam_is_unary(AirE2kOpcode op) {
-#if AIR_EXPERIMENTAL_E2K_PACKED
-  if (op >= AIR_E2K_LDQP) return op == AIR_E2K_QPSWITCHD;
-#endif
+  if (op >= AIR_E2K_QPPACKDL)
+    return op == AIR_E2K_QPSWITCHD || op == AIR_E2K_QPSGN2MSKB;
   return op == AIR_E2K_FSQRTS || op == AIR_E2K_FSQRTID || op >= AIR_E2K_ISTOFS;
 }
 
@@ -310,7 +314,8 @@ static void dam_hoist_region(Emitter *e) {
     while (j > 0) {
       const AirE2kInsn *p = &e->region[j - 1];
       if (p->control != AIR_E2K_ALS && p->control != AIR_E2K_PREP_DISP &&
-          p->control != AIR_E2K_PLS_LANDP)
+          p->control != AIR_E2K_PLS_LANDP && p->control != AIR_E2K_PLS_LANDP3 &&
+          p->control != AIR_E2K_PLS_LANDP4)
         break;
       if (p->control == AIR_E2K_ALS &&
           (p->op == AIR_E2K_RWD || p->op == AIR_E2K_GETSP ||
@@ -387,7 +392,9 @@ static int flush(Emitter *e) {
     }
 #endif
     if ((p->prep != AIR_E2K_NO_OP && e->region[p->prep].control == AIR_E2K_PREP_DISP) ||
-        (p->transfer != AIR_E2K_NO_OP && e->region[p->transfer].control == AIR_E2K_IBRANCH))
+        (p->transfer != AIR_E2K_NO_OP &&
+         (e->region[p->transfer].control == AIR_E2K_IBRANCH ||
+          e->region[p->transfer].control == AIR_E2K_CMP_IBRANCH)))
       e->branch_site = off;
     unsigned alc0 = p->channel_to_op[0];
     if (alc0 != AIR_E2K_NO_OP && e->region[alc0].op == AIR_E2K_RRD_IP &&
@@ -424,13 +431,19 @@ static void issue(Emitter *e, AirE2kInsn i) {
     int is_load = (i.op >= AIR_E2K_LDB && i.op <= AIR_E2K_LDD);
     int is_store = (i.op >= AIR_E2K_STB && i.op <= AIR_E2K_STD);
     int is_fp = (i.op >= AIR_E2K_FADDS && i.op <= AIR_E2K_FDTOFS);
+    /* Linux initializes all %pfpfr sticky flags (0x1fbf, relcc2 speculation.md:277),
+     * so pure FP arithmetic/int->FP conversions can run in speculative mode (,sm)
+     * inside if-converted arms just like MCST LCC (eliminates predicate stalls). */
+    int is_spec_fp = (i.op >= AIR_E2K_FADDS && i.op <= AIR_E2K_FMULD) ||
+                     (i.op >= AIR_E2K_ISTOFS && i.op <= AIR_E2K_IDTOFD) ||
+                     i.op == AIR_E2K_FSTOFD || i.op == AIR_E2K_FDTOFS;
     int is_pure_int = !is_load && !is_store && !is_fp &&
                       !(i.op >= AIR_E2K_UDIVS && i.op <= AIR_E2K_SDIVD) &&
                       !(i.op >= AIR_E2K_CMPESB && i.op <= AIR_E2K_CMPANDEDB) &&
                       i.op != AIR_E2K_MERGES && i.op != AIR_E2K_MERGED &&
                       i.op != AIR_E2K_RRD_IP && i.op != AIR_E2K_GETSP &&
                       i.op != AIR_E2K_MOVTD;
-    int can_spec = is_pure_int || is_load;
+    int can_spec = is_pure_int || is_load || is_spec_fp;
     int writes_var = 0;
     if (can_spec) {
       if (e->f->nvars && e->a.var_reg) {
@@ -544,18 +557,45 @@ static void pls_landp(Emitter *e, unsigned dst_pred, unsigned p0, unsigned p1) {
                         .control=AIR_E2K_PLS_LANDP});
 }
 
-static unsigned pred_val_find(const Emitter *e, unsigned id) {
+static void pls_landp3(Emitter *e, unsigned dst_pred, unsigned p0, unsigned p1, unsigned p2) {
+  issue(e, (AirE2kInsn){.dst=dst_pred, .src1=(p0 & 0xffu) | ((p1 & 0xffu) << 8),
+                        .src2=IMM(p2 & 0xffu), .control=AIR_E2K_PLS_LANDP3});
+}
+
+static void pls_landp4(Emitter *e, unsigned dst_pred, unsigned p0, unsigned p1,
+                       unsigned p2, unsigned p3) {
+  issue(e, (AirE2kInsn){.dst=dst_pred, .src1=(p0 & 0xffu) | ((p1 & 0xffu) << 8),
+                        .src2=IMM((p2 & 0xffu) | ((p3 & 0xffu) << 8)),
+                        .control=AIR_E2K_PLS_LANDP4});
+}
+
+static int pred_val_idx(const Emitter *e, unsigned id) {
   for (unsigned k = 0; k < e->pred_val_n; ++k)
-    if (e->pred_val_id[k] == id) return e->pred_val_cond[k];
-  return 0;
+    if (e->pred_val_id[k] == id) return (int)k;
+  return -1;
+}
+
+static unsigned pred_val_find(const Emitter *e, unsigned id) {
+  int k = pred_val_idx(e, id);
+  return k >= 0 ? e->pred_val_cond[k] : 0;
+}
+
+static void pred_val_put_tree(Emitter *e, unsigned id, unsigned cond,
+                              unsigned nleaves, unsigned inv, const uint8_t *leaves) {
+  if (e->pred_val_n < 16) {
+    unsigned k = e->pred_val_n++;
+    e->pred_val_id[k] = id;
+    e->pred_val_cond[k] = (uint8_t)cond;
+    e->pred_val_nleaves[k] = (uint8_t)nleaves;
+    e->pred_val_inv[k] = (uint8_t)inv;
+    for (unsigned j = 0; j < nleaves && j < 4; ++j)
+      e->pred_val_leaves[k][j] = leaves[j];
+  }
 }
 
 static void pred_val_put(Emitter *e, unsigned id, unsigned cond) {
-  if (e->pred_val_n < 16) {
-    e->pred_val_id[e->pred_val_n] = id;
-    e->pred_val_cond[e->pred_val_n] = (uint8_t)cond;
-    e->pred_val_n++;
-  }
+  uint8_t leaf = (uint8_t)cond;
+  pred_val_put_tree(e, id, cond, 1u, 0u, &leaf);
 }
 
 static int is_cmp_op(AirOp op) {
@@ -567,7 +607,7 @@ static int is_cmp_op(AirOp op) {
 static unsigned e2k_op_pred_cost(const AirFunction *f, const AirValue *v) {
   if (air_e2k_call_site(f, v) || v->op == AIR_ATOMIC_RMW ||
       v->op == AIR_ATOMIC_CAS || v->op == AIR_BITOP ||
-      v->op == AIR_BOUNDS_CHECK)
+      v->op == AIR_BOUNDS_CHECK || v->op == AIR_BLIT_KEY8)
     return 16u;
 #if AIR_EXPERIMENTAL_E2K_PACKED
   if (v->op == AIR_V128_ARITH_MEM && air_e2k_qp_burst(v->imm)) return 16u;
@@ -935,6 +975,7 @@ static int plan_frame(Emitter *e) {
       if (v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS || v->op == AIR_BITOP ||
           v->op == AIR_V128_BIN_MEM || air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT))
         if (e->first < 20) e->first = 20;
+      if (v->op == AIR_BLIT_KEY8 && e->first < 32) e->first = 32;
       if (air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT)) e->first = 34;
 #if AIR_EXPERIMENTAL_E2K_PACKED
       if (v->op == AIR_V128_ARITH_MEM) {
@@ -951,10 +992,6 @@ static int plan_frame(Emitter *e) {
   }
   (void)reentry; (void)first_call;
   e->limit = (f->e2k_opt_flags & AIR_E2K_OPT_ALLOC_RR) ? AIR_E2K_GPRS : GPR_LIMIT;
-#if AIR_E2K_LINK_BYPASS
-  /* Legacy r24/r25 bypass remaps relative to GPR_LIMIT. */
-  if (e->limit > GPR_LIMIT) e->limit = GPR_LIMIT;
-#endif
   if (!air_e2k_allocate_ex(f, &e->a, e->first, e->limit, f->e2k_opt_flags, &e->plan))
     return reject(e, "e2k register allocation failed");
   e->incoming = e->plan.ncalls ? saved : 0;
@@ -1382,18 +1419,18 @@ static int end_branch(Emitter *e, unsigned cur_block, unsigned target, unsigned 
    * DISP+CT costs max(R, 5) cycles whereas IBRANCH costs R + 6 cycles, so
    * DISP+CT strictly dominates IBRANCH for every region length R >= 1. */
   int always_disp = is_backedge || (ipd_opt && condition == AIR_E2K_ALWAYS);
+  /* A not-taken conditional ct only waits 2 cycles after disp (control-transfer.md:196),
+   * so disp+ct strictly beats ibranch (+6c taken) on >= 2-cycle conditional blocks. */
   int use_disp = always_disp
       ? (e->n >= 1 && e->n <= e->region_cap - 2)
       : (ipd_opt
-          ? (e->n >= 5 && e->n <= e->region_cap - 2 && estimate_region_cycles(e) >= 5)
+          ? (e->n >= 2 && e->n <= e->region_cap - 2 && estimate_region_cycles(e) >= 2)
           : (e->n >= 5 && e->n <= e->region_cap - 2));
   if (use_disp) {
-    /* On conditional, backward-loop, or short unconditional branches with
-     * IPD_POLICY, cap prefetch depth to ipd=1 (1x256B L1I line) instead of
-     * implicit ipd=3 (768B). */
-    uint8_t ipd = (ipd_opt && (condition != AIR_E2K_ALWAYS || is_backedge || e->n < 5))
-                  ? 2u /* ipd=1 */ : 0u;
-    issue(e, (AirE2kInsn){.control=AIR_E2K_PREP_DISP, .dst=2, .src2=IMM(0), .ipd=ipd});
+    /* Omit SS.ipd (implicit ipd=3) on v4/v5 matching MCST LCC: ipd=1 adds a
+     * 4-8B SS syllable per disp, saves 0c on L1I hits, and loses +8..144c on
+     * cold L2/DRAM targets (relcc2 control-transfer.md:54-69, 344-368). */
+    issue(e, (AirE2kInsn){.control=AIR_E2K_PREP_DISP, .dst=2, .src2=IMM(0), .ipd=0});
     control(e, AIR_E2K_CT, 2, IMM(0), condition);
   } else {
     control(e, AIR_E2K_IBRANCH, 0, IMM(0), condition);
@@ -1622,6 +1659,20 @@ static int local_branch(Emitter *e, unsigned condition, unsigned *site) {
   return 1;
 }
 
+static int local_cmp_branch(Emitter *e, AirE2kOpcode cmp_op, unsigned lhs,
+                            AirE2kOperand rhs, unsigned invert, unsigned *site) {
+  if (!(e->f->e2k_opt_flags & AIR_E2K_OPT_T9_BRANCH)) {
+    alu(e, cmp_op, 0, lhs, rhs);
+    return local_branch(e, P(0, invert), site);
+  }
+  e->branch_site = UINT_MAX;
+  issue(e, (AirE2kInsn){.op = cmp_op, .dst = 0, .src1 = lhs, .src2 = rhs,
+                        .condition = invert, .control = AIR_E2K_CMP_IBRANCH});
+  if (!flush(e) || e->branch_site == UINT_MAX) return 0;
+  *site = e->branch_site;
+  return 1;
+}
+
 static int patch_to_here(Emitter *e, unsigned site) {
   unsigned delta = e->length - site;
   return air_e2k_patch_disp(e->code + site, delta, delta) ||
@@ -1636,13 +1687,12 @@ static int bounds_check(Emitter *e, unsigned id) {
       air_e2k_target_padding(f->bc_fail_fn))
     return reject(e, "invalid e2k bounds configuration");
 
-  /* Unsigned subtraction covers both sides of the arena. End the packet
-   * region here so no shadow access can issue on the outside path. */
+  /* Unsigned subtraction covers both sides of the arena. Type-9 ctcond
+   * (%MLOCK || ~%cmpN) checks in-bounds with 0-cycle wait on the hot path. */
   unsigned outside, within;
   unsigned addr = force(e, read_value(e, v->a, X), X);
   alu(e, AIR_E2K_SUBD, Y, addr, IMM(f->bc_base));
-  alu(e, AIR_E2K_CMPBDB, 0, Y, IMM(f->bc_span));
-  if (!local_branch(e, P(0, 1), &outside)) return 0;
+  if (!local_cmp_branch(e, AIR_E2K_CMPBDB, Y, IMM(f->bc_span), 1, &outside)) return 0;
 
   /* One signed shadow byte per granule: 0..8 valid bytes, negative for
    * poison. A straddling access needs exact verification by the reporter,
@@ -1652,8 +1702,7 @@ static int bounds_check(Emitter *e, unsigned id) {
   alu(e, AIR_E2K_LDB, Z, Z, IMM(f->bc_shadow));
   alu(e, AIR_E2K_ADDD, Y, Y, IMM((unsigned)v->aux));
   if (!extend(e, Z, REG(Z), 1, 1)) return 0;
-  alu(e, AIR_E2K_CMPLEDB, 0, Y, REG(Z));
-  return local_branch(e, P(0, 0), &within) &&
+  return local_cmp_branch(e, AIR_E2K_CMPLEDB, Y, REG(Z), 0, &within) &&
          guest_call(e, id, NO_REG, addr) && flush(e) && align_target(e) &&
          patch_to_here(e, outside) && patch_to_here(e, within);
 }
@@ -2064,6 +2113,134 @@ static int small_memory(Emitter *e, const AirValue *v, unsigned d) {
   return !e->reason;
 }
 
+/* Color-keyed 8-bit blit: for i in [0, len): if (src[i] != key) dst[i] = src[i].
+ * On E8C2 (iset >= 5), processes 32 bytes/iter (2x128-bit QPF SIMD) inside an
+ * %lsr1 hardware loop using L1D doubleword loads (avoiding v5 LDQP L1 bypass) +
+ * qppackdl/qpcmpeqb/qpand/qpandn/qpor/qpswitchd, followed by a branch-free
+ * predicated %lsr1 byte tail. Returns original dst. */
+static int blit_key8(Emitter *e, const AirValue *v, unsigned d) {
+  if (v->imm > 255u) return reject(e, "invalid e2k blit_key8 key");
+  uint64_t key = v->imm & 0xffu;
+  unsigned a = force(e, read_value(e, v->a, X), X);
+  unsigned b = force(e, read_value(e, v->b, Y), Y);
+  unsigned c = force(e, read_value(e, v->c, Z), Z);
+  unsigned r_ret = gpr(16), r_dst = gpr(17), r_src = gpr(18), r_len = gpr(19);
+  unsigned q_key = gpr(20);
+  move(e, r_ret, REG(a));
+  move(e, r_dst, REG(a));
+  move(e, r_src, REG(b));
+  move(e, r_len, REG(c));
+  unsigned br_done0 = 0;
+  if (!local_cmp_branch(e, AIR_E2K_CMPEDB, r_len, IMM(0), 0, &br_done0)) return 0;
+
+  unsigned br_tail_len = 0, br_tail_ovl = 0, br_done1 = 0;
+  int use_vec = (e->iset >= 5);
+  if (use_vec) {
+    if (!local_cmp_branch(e, AIR_E2K_CMPBDB, r_len, IMM(32), 0, &br_tail_len)) return 0;
+
+    /* Guard forward overlap (dst - src < 32 unsigned) for byte-exact semantics. */
+    alu(e, AIR_E2K_SUBD, X, r_dst, REG(r_src));
+    if (!local_cmp_branch(e, AIR_E2K_CMPBDB, X, IMM(32), 0, &br_tail_ovl)) return 0;
+
+    uint64_t key64 = key * UINT64_C(0x0101010101010101);
+    alu(e, AIR_E2K_SHRD, X, r_len, IMM(5));
+    alu(e, AIR_E2K_ANDD, r_len, r_len, IMM(31));
+    move(e, q_key, IMM(key64));
+    alu(e, AIR_E2K_QPPACKDL, q_key, q_key, REG(q_key));
+    alu(e, AIR_E2K_RWD, AIR_E2K_SR_LSR, 0, IMM(UINT64_C(0x1000002000000000)));
+    alu(e, AIR_E2K_RWD, AIR_E2K_SR_LSR1, 0, REG(X));
+    if (!flush(e)) return 0;
+
+    unsigned disp_vec = e->length;
+    AirE2kBundle disp_pkt = {0};
+    if (!air_e2k_disp(&disp_pkt, 2, 8) || !air_e2k_nop(&disp_pkt, 4) ||
+        !append(e, &disp_pkt) || !align_target(e))
+      return 0;
+    if (!air_e2k_patch_disp(e->code + disp_vec, e->length - disp_vec,
+                            (int64_t)e->length - (int64_t)disp_vec))
+      return reject(e, "e2k blit_key8 vec disp patch failed");
+
+    unsigned s0 = gpr(21), s1 = gpr(22), s2 = gpr(23), s3 = gpr(24);
+    unsigned d0 = gpr(25), d1 = gpr(26), d2 = gpr(27), d3 = gpr(28);
+    unsigned m0 = gpr(29), m1 = gpr(30);
+    alu(e, AIR_E2K_LDD, s0, r_src, IMM(0));
+    alu(e, AIR_E2K_LDD, s1, r_src, IMM(8));
+    alu(e, AIR_E2K_LDD, s2, r_src, IMM(16));
+    alu(e, AIR_E2K_LDD, s3, r_src, IMM(24));
+    alu(e, AIR_E2K_LDD, d0, r_dst, IMM(0));
+    alu(e, AIR_E2K_LDD, d1, r_dst, IMM(8));
+    alu(e, AIR_E2K_LDD, d2, r_dst, IMM(16));
+    alu(e, AIR_E2K_LDD, d3, r_dst, IMM(24));
+    alu(e, AIR_E2K_QPPACKDL, s0, s1, REG(s0));
+    alu(e, AIR_E2K_QPPACKDL, s2, s3, REG(s2));
+    alu(e, AIR_E2K_QPPACKDL, d0, d1, REG(d0));
+    alu(e, AIR_E2K_QPPACKDL, d2, d3, REG(d2));
+    alu(e, AIR_E2K_QPCMPEQB, m0, s0, REG(q_key));
+    alu(e, AIR_E2K_QPCMPEQB, m1, s2, REG(q_key));
+    alu(e, AIR_E2K_QPAND, d0, d0, REG(m0));
+    alu(e, AIR_E2K_QPANDN, s0, s0, REG(m0));
+    alu(e, AIR_E2K_QPAND, d2, d2, REG(m1));
+    alu(e, AIR_E2K_QPANDN, s2, s2, REG(m1));
+    alu(e, AIR_E2K_QPOR, s0, s0, REG(d0));
+    alu(e, AIR_E2K_QPOR, s2, s2, REG(d2));
+    alu(e, AIR_E2K_QPSWITCHD, s1, 0, REG(s0));
+    alu(e, AIR_E2K_QPSWITCHD, s3, 0, REG(s2));
+    alu(e, AIR_E2K_STD, s0, r_dst, IMM(0));
+    alu(e, AIR_E2K_STD, s1, r_dst, IMM(8));
+    alu(e, AIR_E2K_STD, s2, r_dst, IMM(16));
+    alu(e, AIR_E2K_STD, s3, r_dst, IMM(24));
+    alu(e, AIR_E2K_ADDD, r_src, r_src, IMM(32));
+    alu(e, AIR_E2K_ADDD, r_dst, r_dst, IMM(32));
+    issue(e, (AirE2kInsn){.dst = 2, .control = AIR_E2K_CT_LOOP});
+    if (!flush(e)) return 0;
+
+    if (!local_cmp_branch(e, AIR_E2K_CMPEDB, r_len, IMM(0), 0, &br_done1)) return 0;
+  }
+
+  if (!align_target(e)) return 0;
+  unsigned tail_pos = e->length;
+  if (use_vec) {
+    if (!air_e2k_patch_disp(e->code + br_tail_len, e->length - br_tail_len,
+                            (int64_t)tail_pos - (int64_t)br_tail_len) ||
+        !air_e2k_patch_disp(e->code + br_tail_ovl, e->length - br_tail_ovl,
+                            (int64_t)tail_pos - (int64_t)br_tail_ovl))
+      return reject(e, "e2k blit_key8 tail branch patch failed");
+  }
+
+  alu(e, AIR_E2K_RWD, AIR_E2K_SR_LSR, 0, IMM(UINT64_C(0x1000002000000000)));
+  alu(e, AIR_E2K_RWD, AIR_E2K_SR_LSR1, 0, REG(r_len));
+  if (!flush(e)) return 0;
+  unsigned disp_tail = e->length;
+  AirE2kBundle disp_tail_pkt = {0};
+  if (!air_e2k_disp(&disp_tail_pkt, 2, 8) || !air_e2k_nop(&disp_tail_pkt, 4) ||
+      !append(e, &disp_tail_pkt) || !align_target(e))
+    return 0;
+  if (!air_e2k_patch_disp(e->code + disp_tail, e->length - disp_tail,
+                          (int64_t)e->length - (int64_t)disp_tail))
+    return reject(e, "e2k blit_key8 tail disp patch failed");
+
+  alu(e, AIR_E2K_LDB, X, r_src, IMM(0));
+  alu(e, AIR_E2K_CMPEDB, 0, X, IMM(key));
+  issue(e, (AirE2kInsn){.op = AIR_E2K_STB, .dst = X, .src1 = r_dst,
+                        .src2 = IMM(0), .condition = P(0, 1)});
+  alu(e, AIR_E2K_ADDD, r_src, r_src, IMM(1));
+  alu(e, AIR_E2K_ADDD, r_dst, r_dst, IMM(1));
+  issue(e, (AirE2kInsn){.dst = 2, .control = AIR_E2K_CT_LOOP});
+  if (!flush(e)) return 0;
+
+  if (!align_target(e)) return 0;
+  unsigned done_pos = e->length;
+  if (!air_e2k_patch_disp(e->code + br_done0, e->length - br_done0,
+                          (int64_t)done_pos - (int64_t)br_done0))
+    return reject(e, "e2k blit_key8 done0 branch patch failed");
+  if (use_vec && !air_e2k_patch_disp(e->code + br_done1, e->length - br_done1,
+                                     (int64_t)done_pos - (int64_t)br_done1))
+    return reject(e, "e2k blit_key8 done1 branch patch failed");
+
+  move(e, d, REG(r_ret));
+  return !e->reason;
+}
+
 #if AIR_EXPERIMENTAL_E2K_PACKED
 /* Only the implementation owns 128-bit words. Both input snapshots are
  * complete before the first output write, so exact, partial and cross-pack
@@ -2358,6 +2535,9 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
    case AIR_MEMORY:  case AIR_V128_BIN_MEM:
     if (!small_memory(e, v, d)) return 0;
     break;
+  case AIR_BLIT_KEY8:
+    if (!blit_key8(e, v, d)) return 0;
+    break;
 #if AIR_EXPERIMENTAL_E2K_PACKED
   case AIR_V128_ARITH_MEM:
     if (!packed_memory(e,v,d)) return 0;
@@ -2370,10 +2550,31 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
   case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
   case AIR_AND: case AIR_OR:
     if (e->f->e2k_opt_flags & AIR_E2K_OPT_PLS_PRED) {
-      unsigned pa = pred_val_find(e, v->a), pb = pred_val_find(e, v->b);
-      if (pa && pb) {
+      int ia = pred_val_idx(e, v->a), ib = pred_val_idx(e, v->b);
+      if (ia >= 0 && ib >= 0) {
+        unsigned pa = e->pred_val_cond[ia], pb = e->pred_val_cond[ib];
         unsigned pr = pick_pred(e), res_p;
-        if (v->op == AIR_AND) {
+        int is_or = (v->op == AIR_OR);
+        /* Try 2-level PLS0..PLS2 tree collapse (3 or 4 leaves in 1 cycle)
+         * when children have matching conjunctive polarity. */
+        uint8_t leaves[4];
+        unsigned nleaves = 0;
+        unsigned na = e->pred_val_nleaves[ia], nb = e->pred_val_nleaves[ib];
+        int match_a = (na == 1) || (na == 2 && (int)e->pred_val_inv[ia] == is_or);
+        int match_b = (nb == 1) || (nb == 2 && (int)e->pred_val_inv[ib] == is_or);
+        if (match_a && match_b && na + nb <= 4) {
+          if (na == 1) leaves[nleaves++] = (uint8_t)(is_or ? invert_cond(pa) : pa);
+          else { leaves[nleaves++] = e->pred_val_leaves[ia][0]; leaves[nleaves++] = e->pred_val_leaves[ia][1]; }
+          if (nb == 1) leaves[nleaves++] = (uint8_t)(is_or ? invert_cond(pb) : pb);
+          else { leaves[nleaves++] = e->pred_val_leaves[ib][0]; leaves[nleaves++] = e->pred_val_leaves[ib][1]; }
+        }
+        if (nleaves == 4) {
+          pls_landp4(e, pr, leaves[0], leaves[1], leaves[2], leaves[3]);
+          res_p = P(pr, is_or ? 1 : 0);
+        } else if (nleaves == 3) {
+          pls_landp3(e, pr, leaves[0], leaves[1], leaves[2]);
+          res_p = P(pr, is_or ? 1 : 0);
+        } else if (!is_or) {
           pls_landp(e, pr, pa, pb);
           res_p = P(pr, 0);
         } else {
@@ -2386,7 +2587,8 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
           return !e->reason;
         }
         if (feeds_pls_logic(e, e->cur_block, id)) {
-          pred_val_put(e, id, res_p);
+          if (nleaves == 2) pred_val_put_tree(e, id, res_p, 2u, (unsigned)is_or, leaves);
+          else pred_val_put(e, id, res_p);
           return !e->reason;
         }
         merge(e, d, U(0), IMM(1), res_p);
@@ -2418,6 +2620,99 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
     }
     /* fall through */
   case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
+    /* Fuse 64-bit contiguous bitfield extract & shifted masks into 1-cycle
+     * E2K getfd (v3+) and getfzd (v5+, clears low 0..7 bits; semantics.md). */
+    if (!e2k_is_i32(v->type) && air_int_width(v->type) == 64 && e->cur_block) {
+      if (v->op == AIR_SHR && e->f->v[v->b].op == AIR_IMM &&
+          e->f->v[v->b].imm >= 1u && e->f->v[v->b].imm <= 63u &&
+          id + 1u < e->cur_block->end && e->a.last[id] == id + 2u) {
+        const AirValue *nv = &e->f->v[id + 1u];
+        if (nv->op == AIR_AND && !e2k_is_i32(nv->type) && air_int_width(nv->type) == 64) {
+          unsigned other = (nv->a == id) ? nv->b : (nv->b == id ? nv->a : UINT_MAX);
+          if (other != UINT_MAX && e->f->v[other].op == AIR_IMM) {
+            uint64_t m = e->f->v[other].imm;
+            unsigned k = (unsigned)e->f->v[v->b].imm;
+            if (m && (m & (m + 1u)) == 0) {
+              unsigned len = (unsigned)__builtin_ctzll(m + 1u);
+              if (len >= 1u && len <= 63u && k + len <= 64u)
+                return 1; /* Fused into next AIR_AND as 1c GETFD. */
+            }
+          }
+        }
+      }
+      if (v->op == AIR_AND) {
+        unsigned src_id = v->a, mask_id = v->b;
+        if (e->f->v[src_id].op == AIR_IMM && e->f->v[mask_id].op != AIR_IMM) {
+          unsigned t = src_id; src_id = mask_id; mask_id = t;
+        }
+        if (e->f->v[mask_id].op == AIR_IMM) {
+          uint64_t m = e->f->v[mask_id].imm;
+          if (src_id + 1u == id && id > e->cur_block->start && e->a.last[src_id] == id + 1u &&
+              e->f->v[src_id].op == AIR_SHR && !e2k_is_i32(e->f->v[src_id].type) &&
+              air_int_width(e->f->v[src_id].type) == 64 && e->f->v[e->f->v[src_id].b].op == AIR_IMM &&
+              m && (m & (m + 1u)) == 0) {
+            unsigned k = (unsigned)e->f->v[e->f->v[src_id].b].imm;
+            unsigned len = (unsigned)__builtin_ctzll(m + 1u);
+            if (k >= 1u && k <= 63u && len >= 1u && len <= 63u && k + len <= 64u) {
+              unsigned tx = pick_tmp(e, X);
+              unsigned base = left(e, read_value(e, e->f->v[src_id].a, tx), tx);
+              alu(e, AIR_E2K_GETFD, d, base, IMM(k | (len << 6)));
+              break;
+            }
+          }
+          /* Contiguous shifted mask ((1<<len)-1)<<s with 1<=s<=7 -> 1c GETFZD (v5+). */
+          if (e->iset >= 5 && m && (m & 1u) == 0) {
+            unsigned s = (unsigned)__builtin_ctzll(m);
+            uint64_t ms = m >> s;
+            if (s >= 1u && s <= 7u && (ms & (ms + 1u)) == 0) {
+              unsigned len = (unsigned)__builtin_ctzll(ms + 1u);
+              if (len >= 1u && s + len <= 63u) {
+                unsigned tx = pick_tmp(e, X);
+                unsigned base = left(e, read_value(e, src_id, tx), tx);
+                alu(e, AIR_E2K_GETFZD, d, base, IMM(((len + s) << 6) | (s << 13)));
+                break;
+              }
+            }
+          }
+          /* Fuse (x & ((1<<len)-1)) << s (1<=s<=7) into next AIR_SHL as 1c GETFZD (v5+). */
+          if (e->iset >= 5 && m && (m & (m + 1u)) == 0 &&
+              id + 1u < e->cur_block->end && e->a.last[id] == id + 2u) {
+            const AirValue *nv = &e->f->v[id + 1u];
+            if (nv->op == AIR_SHL && !e2k_is_i32(nv->type) && air_int_width(nv->type) == 64 &&
+                nv->a == id && e->f->v[nv->b].op == AIR_IMM) {
+              unsigned s = (unsigned)e->f->v[nv->b].imm;
+              unsigned len = (unsigned)__builtin_ctzll(m + 1u);
+              if (s >= 1u && s <= 7u && len >= 1u && len + s <= 63u)
+                return 1; /* Fused into next AIR_SHL as 1c GETFZD. */
+            }
+          }
+        }
+      }
+      if (v->op == AIR_SHL && e->iset >= 5 && e->f->v[v->b].op == AIR_IMM &&
+          v->a + 1u == id && id > e->cur_block->start && e->a.last[v->a] == id + 1u &&
+          e->f->v[v->a].op == AIR_AND && !e2k_is_i32(e->f->v[v->a].type) &&
+          air_int_width(e->f->v[v->a].type) == 64) {
+        unsigned s = (unsigned)e->f->v[v->b].imm;
+        const AirValue *av = &e->f->v[v->a];
+        unsigned src_id = av->a, mask_id = av->b;
+        if (e->f->v[src_id].op == AIR_IMM && e->f->v[mask_id].op != AIR_IMM) {
+          unsigned t = src_id; src_id = mask_id; mask_id = t;
+        }
+        if (s >= 1u && s <= 7u && e->f->v[mask_id].op == AIR_IMM) {
+          uint64_t m = e->f->v[mask_id].imm;
+          if (m && (m & (m + 1u)) == 0) {
+            unsigned len = (unsigned)__builtin_ctzll(m + 1u);
+            if (len >= 1u && len + s <= 63u) {
+              unsigned tx = pick_tmp(e, X);
+              unsigned base = left(e, read_value(e, src_id, tx), tx);
+              unsigned off = (64u - s) & 63u;
+              alu(e, AIR_E2K_GETFZD, d, base, IMM(off | ((len + s) << 6) | (s << 13)));
+              break;
+            }
+          }
+        }
+      }
+    }
   case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FDIV:
     if (!binary(e, v, d)) return 0;
     break;
@@ -2433,6 +2728,19 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
     break;
   }
   case AIR_ZERO: case AIR_ICMP: case AIR_FCMP: {
+    /* Fuse single-use (a < b ? a : b) / (a > b ? a : b) FP select directly into
+     * 2-cycle E2K fmind/fmaxd/fmins/fmaxs (x86 minsd/maxsd NaN/zero semantics). */
+    if (v->op == AIR_FCMP && e->cur_block &&
+        ((AirCc)v->aux == AIR_CC_SLT || (AirCc)v->aux == AIR_CC_SGT) &&
+        e->a.last[id] > id + 1 && e->a.last[id] <= e->cur_block->end) {
+      unsigned su = e->a.last[id] - 1;
+      const AirValue *sv = &e->f->v[su];
+      if (sv->op == AIR_SELECT && air_is_float_type(sv->type) &&
+          sv->a == id && sv->b == v->a && sv->c == v->b &&
+          !(e->cur_block->exit == AIR_JNZ && e->cur_block->result == id) &&
+          is_pred_sole_use(e, e->cur_block, id, su))
+        return 1;
+    }
     unsigned p = 0;
     if (v->op == AIR_ZERO) {
       unsigned pa = pred_val_find(e, v->a);
@@ -2457,6 +2765,25 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
     break;
   }
   case AIR_SELECT: {
+    if (air_is_float_type(v->type) && e->cur_block && v->a >= e->cur_block->start &&
+        v->a < id && e->f->v[v->a].op == AIR_FCMP) {
+      const AirValue *fv = &e->f->v[v->a];
+      if (((AirCc)fv->aux == AIR_CC_SLT || (AirCc)fv->aux == AIR_CC_SGT) &&
+          v->b == fv->a && v->c == fv->b &&
+          e->a.last[v->a] == id + 1 &&
+          !(e->cur_block->exit == AIR_JNZ && e->cur_block->result == v->a) &&
+          is_pred_sole_use(e, e->cur_block, v->a, id)) {
+        *condition = 0;
+        int single = v->type == AIR_F32;
+        AirE2kOpcode mop = ((AirCc)fv->aux == AIR_CC_SLT)
+          ? (single ? AIR_E2K_FMINS : AIR_E2K_FMIND)
+          : (single ? AIR_E2K_FMAXS : AIR_E2K_FMAXD);
+        unsigned tx = pick_tmp(e, X), ty = pick_tmp(e, Y);
+        unsigned lhs = left(e, read_value(e, v->b, tx), tx);
+        alu(e, mop, d, lhs, read_value(e, v->c, ty));
+        break;
+      }
+    }
     unsigned p = *condition;
     *condition = 0;
     if (!p) p = pred_val_find(e, v->a);
@@ -2477,6 +2804,56 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
     }
     break;
   }
+  case AIR_WORD_BUILTIN: {
+    if (!air_word_builtin_mode_valid(v->aux))
+      return reject(e, "invalid AIR_WORD_BUILTIN mode on e2k");
+    AirWordBuiltinKind wk = air_word_builtin_kind(v->aux);
+    unsigned wbytes = air_word_builtin_bytes(v->aux);
+    unsigned tx = pick_tmp(e, X);
+    AirE2kOperand av = read_value(e, v->a, tx);
+    if (wbytes == 4) av = narrow_imm(av);
+    switch (wk) {
+    case AIR_WORD_OP_POPCNT:
+      alu(e, wbytes == 4 ? AIR_E2K_POPCNTS : AIR_E2K_POPCNTD, d, 0, av);
+      break;
+    case AIR_WORD_OP_CTZ: {
+      /* On E2K, lzcntd(0)==64 and lzcnts(0)==32: bitrev + lzcnt gives exact
+       * AIR_WORD_ZERO_WIDTH trailing-zero count in 2 cycles. */
+      unsigned ty = pick_tmp(e, Y);
+      alu(e, wbytes == 4 ? AIR_E2K_BITREVS : AIR_E2K_BITREVD, ty, 0, av);
+      alu(e, wbytes == 4 ? AIR_E2K_LZCNTS : AIR_E2K_LZCNTD, d, 0, REG(ty));
+      break;
+    }
+    case AIR_WORD_OP_BSR: {
+      unsigned ty = pick_tmp(e, Y);
+      alu(e, wbytes == 4 ? AIR_E2K_LZCNTS : AIR_E2K_LZCNTD, ty, 0, av);
+      alu(e, wbytes == 4 ? AIR_E2K_SUBS : AIR_E2K_SUBD, d,
+          wbytes == 4 ? U(31) : left(e, IMM(63), tx), REG(ty));
+      break;
+    }
+    case AIR_WORD_OP_ROR: {
+      unsigned cnt = air_word_builtin_count(v->aux);
+      unsigned lhs = left(e, av, tx);
+      alu(e, wbytes == 4 ? AIR_E2K_SCRS : AIR_E2K_SCRD, d, lhs, IMM(cnt));
+      break;
+    }
+    default:
+      return reject(e, "unsupported AIR_WORD_BUILTIN kind on e2k");
+    }
+    break;
+  }
+  case AIR_PREFETCH: {
+    /* E8C2 has no hardware data prefetcher (relcc2 timing.md:889, 1012-1033):
+     * emit speculative byte load to %empty (0xdf). On E8C2 (iset==5), mas=0
+     * prefetches into L1+L2 cleanly (PREFETCH_EMPTY erratum is v6-only); on
+     * v6+ use mas=0x20 (L2) to stay erratum-safe. */
+    unsigned tx = pick_tmp(e, X);
+    unsigned addr = left(e, read_value(e, v->a, tx), tx);
+    uint8_t pmas = (e->iset == 5) ? 0u : AIR_E2K_MAS_L1_BYPASS;
+    issue(e, (AirE2kInsn){.op = AIR_E2K_LDB, .dst = AIR_E2K_EMPTY, .src1 = addr,
+                          .src2 = IMM(0), .speculative = 1, .mas = pmas});
+    return !e->reason;
+  }
   case AIR_FMA: case AIR_FNEG: case AIR_FABS: case AIR_FSQRT: case AIR_FCONVERT:
   case AIR_I2F: case AIR_U2F: case AIR_F2I: case AIR_F2U:
     if (!floating(e, v, d)) return 0;
@@ -2492,20 +2869,127 @@ static int value(Emitter *e, unsigned id, unsigned block_end, unsigned *conditio
   return !e->reason;
 }
 
-/* Intervals are disjoint in signed-key order. Split larger lists at the
- * median and test each interval via unsigned subtraction; neither long
- * ranges nor sparse switches require a giant jump table. */
+/* Pad code stream so [e->length .. e->length + table_bytes) never touches an
+ * MCSTBug-146897 forbidden 4 KiB window ([0xdc0..0xe00) or [0xee0..0x1000)). */
+static int align_table_146897(Emitter *e, unsigned table_bytes) {
+  for (unsigned guard = 0; guard < 3; ++guard) {
+    unsigned po = (e->f->e2k_code_page_offset + e->length) & 4095u;
+    size_t pad = 0;
+    if (po < 0xdc0u && po + table_bytes > 0xdc0u) {
+      pad = (0xe00u + table_bytes <= 0xee0u) ? (size_t)(0xe00u - po) : (size_t)(0x1000u - po);
+    } else if (po >= 0xdc0u && po < 0xe00u) {
+      pad = (0xe00u + table_bytes <= 0xee0u) ? (size_t)(0xe00u - po) : (size_t)(0x1000u - po);
+    } else if (po >= 0xe00u && po + table_bytes > 0xee0u) {
+      pad = (size_t)(0x1000u - po);
+    }
+    if (!pad) return 1;
+    if (pad > AIR_MAX_BYTES - e->length)
+      return reject(e, "e2k switch table padding exceeds code limit");
+    if (e->capacity - e->length < pad) {
+      uint8_t *p = reserve(e->code, &e->capacity, e->length + (unsigned)pad, 1);
+      if (!p) return reject(e, "e2k switch table pad alloc failed");
+      e->code = p;
+    }
+    if (!air_e2k_pad(e->code + e->length, pad))
+      return reject(e, "e2k switch table pad failed");
+    if (e->f->e2k_stats) {
+      unsigned pkts = ((unsigned)pad + AIR_E2K_BUNDLE_MAX - 1) / AIR_E2K_BUNDLE_MAX;
+      e->stats.padding_packets += pkts;
+      e->stats.padding_bytes += (unsigned)pad;
+      e->stats.packet_count += pkts;
+      e->stats.occupancy[0] += pkts;
+    }
+    e->length += (unsigned)pad;
+  }
+  return 1;
+}
+
+/* Intervals are disjoint in signed-key order. Dense switches emit a flat O(1)
+ * PIC 16-byte unconditional `ibranch` trampoline table (zero data-cache loads,
+ * valid E2K bundles for AOT decoding, MCSTBug-146897-safe). Small single-key
+ * switches evaluate all compares in 1 bundle; sparse trees use type-9 splits. */
 static int switch_tree(Emitter *e, unsigned cur_block, unsigned selector,
                        unsigned start, unsigned count, unsigned otherwise) {
   const AirSwitchCase *cases = e->f->switch_cases;
+  if (count >= 5) {
+    int64_t min_k = cases[start].key;
+    const AirSwitchCase *last_c = &cases[start + count - 1u];
+    uint64_t span_u = (uint64_t)(last_c->key - min_k) + (uint64_t)last_c->span;
+    uint64_t covered = 0;
+    for (unsigned j = 0; j < count; ++j) covered += (uint64_t)cases[start + j].span + 1u;
+    if (span_u < 128u && covered * 2u >= span_u + 1u) {
+      unsigned entries = (unsigned)(span_u + 1u);
+      unsigned table_bytes = entries * 16u;
+      if (e->length + table_bytes + 4096u < AIR_MAX_BYTES) {
+        unsigned idx_r = selector;
+        if (min_k != 0) {
+          alu(e, AIR_E2K_SUBD, Y, selector, IMM((uint64_t)min_k));
+          idx_r = Y;
+        }
+        /* Range guard (type-9 %MLOCK || ~%cmpN when enabled on real silicon).
+         * Never elide on otherwise == cur_block + 1 because trampoline follows. */
+        unsigned guard_site = 0;
+        if (!local_cmp_branch(e, AIR_E2K_CMPBDB, idx_r, IMM(entries), 1, &guard_site) ||
+            !fixup(e, FIX_BRANCH, guard_site, guard_site, otherwise))
+          return 0;
+
+        e->link_base = e->link_site = UINT_MAX;
+        alu(e, AIR_E2K_RRD_IP, Z, 0, IMM(0));
+        if (e->reason) return 0;
+        e->refs[e->n - 1].kind = REF_CALL_IP;
+        alu(e, AIR_E2K_SHLD, Y, idx_r, IMM(4)); /* 16 bytes per ibranch slot */
+        reference(e, Z, Z, (Reference){.kind = REF_LINK});
+        alu(e, AIR_E2K_ADDD, Z, Z, REG(Y));
+        control(e, AIR_E2K_PREP_MOVTD, 1, REG(Z), 0);
+        control(e, AIR_E2K_CT, 1, IMM(0), 0);
+        if (!flush(e)) return 0;
+        if (e->link_base == UINT_MAX || e->link_site == UINT_MAX)
+          return reject(e, "missing e2k switch table ip/literal");
+        unsigned rrd_ip = e->link_base, lit_site = e->link_site;
+
+        if (!align_table_146897(e, table_bytes)) return 0;
+        unsigned table_pos = e->length;
+        air_e2k_write_literal64(e->code + lit_site, (uint64_t)(table_pos - rrd_ip));
+
+        unsigned ci = 0;
+        for (unsigned k = 0; k < entries; ++k) {
+          int64_t key = min_k + (int64_t)k;
+          while (ci < count && key > cases[start + ci].key + (int64_t)cases[start + ci].span)
+            ++ci;
+          unsigned tgt = (ci < count && key >= cases[start + ci].key)
+                           ? cases[start + ci].block : otherwise;
+          unsigned slot_pos = e->length;
+          AirE2kBundle tr = {0};
+          if (!air_e2k_ibranch(&tr, 0, AIR_E2K_ALWAYS) || !append(e, &tr))
+            return 0;
+          if (e->length - slot_pos != 16u)
+            return reject(e, "e2k switch trampoline slot size mismatch");
+          if (!fixup(e, FIX_BRANCH, slot_pos, slot_pos, tgt)) return 0;
+        }
+        return 1;
+      }
+    }
+  }
   if (count > 4) {
     unsigned mid = count / 2;
-    alu(e, AIR_E2K_CMPLDB, 0, selector, IMM(cases[start + mid].key));
     unsigned split;
-    if (!local_branch(e, P(0, 0), &split) ||
+    if (!local_cmp_branch(e, AIR_E2K_CMPLDB, selector, IMM(cases[start + mid].key), 0, &split) ||
         !switch_tree(e, cur_block, selector, start + mid, count - mid, otherwise) ||
         !align_target(e) || !patch_to_here(e, split)) return 0;
     return switch_tree(e, cur_block, selector, start, mid, otherwise);
+  }
+  if (count >= 2) {
+    int all_single = 1;
+    for (unsigned j = 0; j < count; ++j)
+      if (cases[start + j].span) { all_single = 0; break; }
+    if (all_single) {
+      /* Issue all 2..4 integer compares in parallel across ALC0/1/3/4! */
+      for (unsigned j = 0; j < count; ++j)
+        alu(e, AIR_E2K_CMPEDB, 6u + j, selector, IMM(cases[start + j].key));
+      for (unsigned j = 0; j < count; ++j)
+        if (!end_branch(e, cur_block, cases[start + j].block, P(6u + j, 0))) return 0;
+      return end_branch(e, cur_block, otherwise, AIR_E2K_ALWAYS);
+    }
   }
   for (unsigned j = 0; j < count; ++j) {
     const AirSwitchCase *c = &cases[start + j];
@@ -2576,17 +3060,10 @@ static int exit_block(Emitter *e, unsigned cur_block, const AirBlock *b,
       }
     }
     if (e->frame_size) alu(e, AIR_E2K_ADDD, SP, SP, IMM(e->frame_size));
-    if (e->used_dam) {
-      /* Invalidate hardware DAM table entries before leaving a function that
-       * used data speculation so physical-register tags cannot alias callers. */
-      unsigned ztmp = pick_tmp(e, X);
-      alu(e, AIR_E2K_ADDS, ztmp, U(0), IMM(0));
-      if (!flush(e)) return 0;
-      AirE2kBundle dam_pkt = {0};
-      if (!air_e2k_dam_inv(&dam_pkt, 2, ztmp) || !air_e2k_nop(&dam_pkt, 3) ||
-          !append(e, &dam_pkt))
-        return 0;
-    }
+    /* Every dam_hoist_region() lock (mas=0x4,sm) is paired with an unconditional
+     * check-and-unlock (mas=0x3) in the same straight-line region, so no DAM
+     * entries outlive a region and epilogue mmurw %dam_inv (+5c) is unnecessary. */
+    (void)e->used_dam;
     control(e, AIR_E2K_CT, 3, IMM(0), 0);
     return flush(e);
   case AIR_JMP: return end_branch(e, cur_block, b->target, AIR_E2K_ALWAYS);
@@ -2622,8 +3099,11 @@ static int exit_block(Emitter *e, unsigned cur_block, const AirBlock *b,
   }
   case AIR_TRAP:
     /* Non-speculative divide by zero synchronously traps on every v3+
-     * CPU. No invented illegal encoding or kernel ABI dependency. */
+     * CPU. Co-issue an unconditional self-branch so the trap packet also
+     * satisfies the AOT text invariant (final packet ends with transfer). */
+    if (!e->n && !align_target(e)) return 0;
     alu(e, AIR_E2K_UDIVD, X, U(0), IMM(0));
+    control(e, AIR_E2K_IBRANCH, 0, IMM(0), AIR_E2K_ALWAYS);
     return flush(e);
   default: return reject(e, "unsupported AIR exit on e2k");
   }
@@ -2641,7 +3121,8 @@ static int self_loop(const Emitter *e, unsigned k) {
     if (!e->a.last[j]) continue;
     const AirValue *v = f->v + j;
     if (air_e2k_call_site(f, v) || v->op == AIR_ATOMIC_RMW ||
-        v->op == AIR_ATOMIC_CAS || v->op == AIR_BITOP)
+        v->op == AIR_ATOMIC_CAS || v->op == AIR_BITOP ||
+        v->op == AIR_BLIT_KEY8)
       return 0;
   }
   return 1;
@@ -2649,10 +3130,7 @@ static int self_loop(const Emitter *e, unsigned k) {
 
 static int loop_entry(Emitter *e) {
   e->branch_site = UINT_MAX;
-  /* Cap loop-body prefetch to ipd=1 (256B) under IPD_POLICY instead of
-   * implicit ipd=3 (768B), avoiding L1I pollution past short loop bodies. */
-  uint8_t ipd = (e->f->e2k_opt_flags & AIR_E2K_OPT_IPD_POLICY) ? 2u /* ipd=1 */ : 0u;
-  issue(e, (AirE2kInsn){.control=AIR_E2K_PREP_DISP, .dst=2, .src2=IMM(0), .ipd=ipd});
+  issue(e, (AirE2kInsn){.control=AIR_E2K_PREP_DISP, .dst=2, .src2=IMM(0), .ipd=0});
   return flush(e) && e->branch_site != UINT_MAX && align_target(e) &&
          patch_to_here(e, e->branch_site);
 }
@@ -2676,6 +3154,7 @@ static int ifconv_arm_ok(const Emitter *e, unsigned k) {
     case AIR_ADD: case AIR_SUB: case AIR_MUL: case AIR_UMULHI:
     case AIR_AND: case AIR_OR: case AIR_XOR: case AIR_SHL: case AIR_SHR: case AIR_SAR:
     case AIR_SEXT: case AIR_ZEXT: case AIR_NEG: case AIR_BNOT:
+    case AIR_WORD_BUILTIN: case AIR_PREFETCH:
     case AIR_FADD: case AIR_FSUB: case AIR_FMUL: case AIR_FMA: case AIR_FNEG: case AIR_FABS:
     case AIR_FSQRT: case AIR_FCONVERT: case AIR_I2F:
       break;
@@ -2914,7 +3393,8 @@ static int match_hw_loop(const Emitter *e, unsigned k, HwLoopInfo *out) {
         v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
         v->op == AIR_BITOP || v->op == AIR_UDIV || v->op == AIR_SDIV ||
         v->op == AIR_UMOD || v->op == AIR_SMOD || air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT) ||
-        air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT) || v->op == AIR_V128_BIN_MEM)
+        air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT) || v->op == AIR_V128_BIN_MEM ||
+        v->op == AIR_BLIT_KEY8)
       return 0;
     if (i > cid && (v->a == cid || v->b == cid || v->c == cid)) return 0;
     if (v->op == AIR_VSET) {
@@ -3110,7 +3590,8 @@ static int match_hw_loop_2blk(const Emitter *e, const uint8_t *in_deg,
           v->op == AIR_ATOMIC_RMW || v->op == AIR_ATOMIC_CAS ||
           v->op == AIR_BITOP || v->op == AIR_UDIV || v->op == AIR_SDIV ||
           v->op == AIR_UMOD || v->op == AIR_SMOD || air_memory_is(v->op, v->aux, AIR_MEM_COPY_SNAPSHOT) ||
-          air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT) || v->op == AIR_V128_BIN_MEM)
+          air_memory_is(v->op, v->aux, AIR_MEM_COMPARE_DIFFERENT) || v->op == AIR_V128_BIN_MEM ||
+          v->op == AIR_BLIT_KEY8)
         return 0;
       if (v->op == AIR_VSET) {
         if (v->imm == iv_var) {
@@ -3226,7 +3707,9 @@ static void match_aau_loop(Emitter *e, unsigned body_blk, const HwLoopInfo *hw) 
 #if AIR_EXPERIMENTAL_E2K_UNROLL
   if (e->ordered_guest_memory) return;
 #endif
-  if (hw->bound_kind == 0 && hw->bound_val < 16) return;
+  /* Skip short constant loops (<64 iters): non-pipelined 5c mova + ~35c APB
+   * setup/prefill/teardown only pays off on larger streams (relcc2 apb.md:362). */
+  if (hw->bound_kind == 0 && hw->bound_val < 64) return;
 
   const AirBlock *bm = &f->block[body_blk];
   uint8_t var_written[256] = {0};
@@ -3236,10 +3719,12 @@ static void match_aau_loop(Emitter *e, unsigned body_blk, const HwLoopInfo *hw) 
     if (air_mem_is_volatile(v) || air_e2k_call_site(f, v) ||
         v->op == AIR_BOUNDS_CHECK || v->op == AIR_LADDR ||
         air_memory_writes(v->op, v->aux) ||
-        v->op == AIR_V128_ARITH_MEM || v->op == AIR_V128_BIN_MEM)
+        v->op == AIR_V128_ARITH_MEM || v->op == AIR_V128_BIN_MEM ||
+        v->op == AIR_BLIT_KEY8)
       return;
-    /* Disallow non-frame guest stores so APB buffers never alias loop writes. */
-    if (v->op == AIR_STORE && f->v[v->a].op != AIR_FRAME_ADDR)
+    /* APB is incoherent with stores (apb.md:211): disallow non-frame stores and
+     * require private_frame so escaped stack slots can never alias base_reg. */
+    if (v->op == AIR_STORE && (!e->private_frame || f->v[v->a].op != AIR_FRAME_ADDR))
       return;
     if (v->op == AIR_VSET && v->imm < 256)
       var_written[v->imm] = 1;
@@ -3287,7 +3772,8 @@ static void match_aau_loop(Emitter *e, unsigned body_blk, const HwLoopInfo *hw) 
 /* Emit E2K-v5 AAU descriptor writes (%aad, %aaind, %aaincr), %lsr/%lsr1
  * counters (strictly before bap for kernel trap-restart correctness), ldisp
  * %ctpr2, bap + 22-cycle APB prefill lead, and the 16-byte .Lapb fapb packet. */
-static int emit_aau_loop_prelude(Emitter *e, unsigned iv_r, unsigned trip_r) {
+static int emit_aau_loop_prelude(Emitter *e, unsigned iv_r, unsigned trip_r,
+                                 int sign_ext_iv32) {
   unsigned nst = e->aau_nstreams;
   alu(e, AIR_E2K_ADDS, Y, U(0), IMM(0));
   if (!flush(e)) return 0;
@@ -3296,15 +3782,22 @@ static int emit_aau_loop_prelude(Emitter *e, unsigned iv_r, unsigned trip_r) {
     unsigned base_r = e->aau_streams[s].base_reg;
     unsigned scale = e->aau_streams[s].iv_scale;
     int64_t boff = e->aau_streams[s].byte_off;
+    unsigned iv_use = iv_r;
+    if (sign_ext_iv32) {
+      /* Under dbl=1, negative 32-bit IVs would zero-extend to ~4 GiB and put
+       * %aaind 4-32 GiB OOB, spinning in the E8C2 kernel (apb.md:721-727). */
+      if (!extend(e, Z, REG(iv_r), 4, 1)) return 0;
+      iv_use = Z;
+    }
     if (scale == 1) {
-      alu(e, AIR_E2K_ADDD, Z, base_r, REG(iv_r));
+      alu(e, AIR_E2K_ADDD, Z, base_r, REG(iv_use));
     } else if ((scale & (scale - 1u)) == 0) {
       unsigned sh = 0;
       while ((1u << sh) < scale) ++sh;
-      alu(e, AIR_E2K_SHLD, Z, iv_r, IMM(sh));
+      alu(e, AIR_E2K_SHLD, Z, iv_use, IMM(sh));
       alu(e, AIR_E2K_ADDD, Z, base_r, REG(Z));
     } else {
-      alu(e, AIR_E2K_MULD, Z, iv_r, IMM(scale));
+      alu(e, AIR_E2K_MULD, Z, iv_use, IMM(scale));
       alu(e, AIR_E2K_ADDD, Z, base_r, REG(Z));
     }
     if (boff) alu(e, AIR_E2K_ADDD, Z, Z, IMM((uint64_t)boff));
@@ -3404,6 +3897,20 @@ static int generate(Emitter *e) {
     return reject(e, "e2k does not support physical register variables or inline assembly");
   if (f->nvars > AIR_MAX_VALUES || !air_optimize(f, &e->a))
     return reject(e, "e2k AIR optimization failed");
+  /* Run cross-arch global SSA (GVN/const/copy/phi-fold/DCE) and 2-round LICM
+   * just like x86-64/ARM64/s390x so E2K loops get hoisted invariants & clean
+   * induction variables before HW-loop, AAU, and VLIW scheduling. */
+  if (f->e2k_opt_flags && !f->nasms && !f->has_setjmp && !f->e2k_blocks) {
+    AirSsaStats ssa = air_global_ssa_policy(f, &e->a, 0);
+    if ((ssa.folds || ssa.dead) && !air_optimize(f, &e->a))
+      return reject(e, "e2k post-SSA AIR optimization failed");
+    if (f->use_cfg_analysis) {
+      for (unsigned round = 0; round < 2 && air_licm(f, &e->a, 1); ++round) {
+        if (!air_optimize(f, &e->a))
+          return reject(e, "e2k post-LICM AIR optimization failed");
+      }
+    }
+  }
   /* Run #2 private-slot bitset DSE/RSE, #3 cross-block slot RLE, local AA RLE,
    * and (on AOT/CFG-enabled functions) #5 cheap sparse MemorySSA even though
    * E2K skips pre-RA sched.c: cuts redundant ALC2/ALC5 memory traffic before
@@ -3604,7 +4111,7 @@ static int generate(Emitter *e) {
       }
       if (hw2_tail == k + 1) match_aau_loop(e, k + 1, &hw);
       if (e->aau_nstreams) {
-        if (!emit_aau_loop_prelude(e, iv_r, X)) {
+        if (!emit_aau_loop_prelude(e, iv_r, X, hw.is32 && hw.is_signed)) {
           free(in_deg); free(loop_hdr); return 0;
         }
       } else {
@@ -3644,7 +4151,7 @@ static int generate(Emitter *e) {
       merge(e, X, U(1), REG(X), P(0, 0));
       match_aau_loop(e, k, &hw);
       if (e->aau_nstreams) {
-        if (!emit_aau_loop_prelude(e, iv_r, X)) {
+        if (!emit_aau_loop_prelude(e, iv_r, X, hw.is32 && hw.is_signed)) {
           free(in_deg); free(loop_hdr); return 0;
         }
       } else {
@@ -3690,7 +4197,7 @@ static int generate(Emitter *e) {
         if (!e->a.last[j]) continue;
         AirOp jo = f->v[j].op;
         if (air_e2k_call_site(f, &f->v[j]) || jo == AIR_ATOMIC_RMW ||
-            jo == AIR_ATOMIC_CAS || jo == AIR_BITOP) {
+            jo == AIR_ATOMIC_CAS || jo == AIR_BITOP || jo == AIR_BLIT_KEY8) {
           can_hoist = 0;
           break;
         }
@@ -4028,7 +4535,7 @@ int air_compile_e2k(AirFunction *f, AirMachineCode *out, AirRelocs *relocs,
     return air_compile_fail(error, "invalid e2k block map capacity", 0);
 #if AIR_EXPERIMENTAL_E2K_SSA
   E2kSsaCopy *ssa = NULL;
-  if (!ordered && f->is_aot && (f->e2k_ssa_flags & AIR_E2K_SSA_FRAME))
+  if (!ordered && (f->e2k_ssa_flags & AIR_E2K_SSA_FRAME))
     ssa = e2k_ssa_copy(f);
   if (ssa) {
     e.f = &ssa->f;
